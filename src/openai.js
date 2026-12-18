@@ -1,244 +1,172 @@
-const DIRECT_DELTA_PATHS = [
-  ['delta', 'text'],
-  ['delta', 'content'],
-  ['delta', 'output_text'],
-  ['event', 'delta', 'text'],
-  ['event', 'delta', 'content'],
-  ['message', 'delta', 'text'],
-  ['message', 'delta', 'content'],
-  ['text_delta'],
-  ['partial_text'],
-  ['content_delta', 'text'],
-  ['output_text_delta'],
-];
+import { randomBytes } from 'node:crypto';
 
-const FULL_TEXT_PATHS = [
-  ['text'],
-  ['content', 'text'],
-  ['message', 'text'],
-  ['message', 'content', 'text'],
-  ['event', 'text'],
-  ['event', 'content', 'text'],
-];
+const ROLES = { __proto__: null, developer: 'Developer', system: 'System', assistant: 'Assistant', tool: 'Tool' };
+const CONTROL_STRINGS = new Set(['idle', 'running', 'rescheduling', 'terminated']);
+const DELTA_KEYS = ['text', 'content', 'output_text', 'delta'];
 
 export function formatMessagesAsPrompt(messages = []) {
-  if (!Array.isArray(messages) || messages.length === 0) {
-    return '';
-  }
-
+  if (!Array.isArray(messages) || messages.length === 0) return '';
   const parts = [];
-  for (const message of messages) {
-    if (!message || typeof message !== 'object') continue;
-    const role = normalizeRole(message.role);
-    const text = contentToText(message.content);
-    if (!text) continue;
-    parts.push(`${role}: ${text}`);
+  for (const m of messages) {
+    if (!m || typeof m !== 'object') continue;
+    const text = contentToText(m.content);
+    if (text.trim()) parts.push(`${ROLES[String(m.role || 'user').toLowerCase()] || 'User'}: ${text}`);
   }
   return parts.join('\n\n');
 }
 
 export function chatCompletionId(prefix = 'chatcmpl') {
-  return `${prefix}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}_${randomBytes(6).toString('hex')}`;
 }
 
 export function openAIModelsResponse(modelMap) {
-  const now = Math.floor(Date.now() / 1000);
+  const created = Math.floor(Date.now() / 1000);
   return {
     object: 'list',
-    data: Object.keys(modelMap).map((id) => ({
-      id,
-      object: 'model',
-      created: now,
-      owned_by: 'qoder-proxy-api',
-    })),
+    data: Object.keys(modelMap).map((id) => ({ id, object: 'model', created, owned_by: 'qoder-proxy-api' })),
   };
 }
 
 export function buildChatCompletion({ id, model, text, finishReason = 'stop' }) {
-  const created = Math.floor(Date.now() / 1000);
   return {
-    id,
-    object: 'chat.completion',
-    created,
-    model,
-    choices: [
-      {
-        index: 0,
-        message: { role: 'assistant', content: text || '' },
-        finish_reason: finishReason,
-      },
-    ],
-    usage: {
-      prompt_tokens: 0,
-      completion_tokens: 0,
-      total_tokens: 0,
-    },
+    id, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model,
+    choices: [{ index: 0, message: { role: 'assistant', content: text || '' }, finish_reason: finishReason }],
+    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
   };
 }
 
 export function buildResponsesCompletion({ id, model, text, status = 'completed' }) {
-  const outputId = `msg_${id.replace(/[^a-zA-Z0-9_]/g, '')}`;
   return {
-    id,
-    object: 'response',
-    created_at: Math.floor(Date.now() / 1000),
-    status,
-    model,
-    output: [
-      {
-        id: outputId,
-        type: 'message',
-        status: 'completed',
-        role: 'assistant',
-        content: [{ type: 'output_text', text: text || '', annotations: [] }],
-      },
-    ],
+    id, object: 'response', created_at: Math.floor(Date.now() / 1000), status, model,
+    output: [{
+      id: `msg_${id.replace(/[^a-zA-Z0-9_]/g, '')}`, type: 'message', status: 'completed', role: 'assistant',
+      content: [{ type: 'output_text', text: text || '', annotations: [] }],
+    }],
     output_text: text || '',
-    usage: {
-      input_tokens: 0,
-      output_tokens: 0,
-      total_tokens: 0,
-    },
+    usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
   };
 }
 
 export function extractTextDelta(sseEvent, state = {}) {
-  const eventName = String(sseEvent?.event || '').toLowerCase();
   const data = sseEvent?.json ?? sseEvent?.data;
   if (data == null || data === '[DONE]') return '';
+  const ev = lower(data.type || sseEvent.event);
+  if (/^(user\.|session\.|agent\.(thinking|tool_use))/.test(ev)) return '';
+  const id = data.event_id || data.id || sseEvent.id;
+  if (id && state.completed?.has(id)) return '';
+  if (id && id !== state.id) {
+    state.id = id;
+    state.emitted = '';
+  }
 
   if (typeof data === 'string') {
-    if (looksLikeStatus(eventName) || looksLikeControl(data)) return '';
-    return eventName.includes('delta') || eventName.includes('message') ? data : '';
+    if (ev.includes('status') || ev.includes('heartbeat') || CONTROL_STRINGS.has(data.toLowerCase())) return '';
+    const text = ev.includes('delta') || ev.includes('message') ? data : '';
+    if (text) state.emitted = (state.emitted || '') + text;
+    return text;
   }
 
-  for (const path of DIRECT_DELTA_PATHS) {
-    const value = getPath(data, path);
-    if (typeof value === 'string' && value) return value;
+  const d = data.delta;
+  const ed = data.event?.delta;
+  const md = data.message?.delta;
+  let direct =
+    str(d?.content?.text) || str(d?.text) || str(d?.content) || str(d?.output_text) ||
+    str(ed?.text) || str(ed?.content) ||
+    str(md?.text) || str(md?.content) ||
+    str(data.text_delta) || str(data.partial_text) ||
+    str(data.content_delta?.text) || str(data.output_text_delta) ||
+    extractFromContentArray(d?.content || ed?.content || md?.content);
+
+  if (!direct && (ev.includes('delta') || lower(sseEvent.event).includes('delta'))) direct = findStringByKey(data, DELTA_KEYS);
+  if (direct) {
+    state.emitted = (state.emitted || '') + direct;
+    return direct;
   }
 
-  const contentDelta = extractFromContentArray(data?.delta?.content || data?.event?.delta?.content || data?.message?.delta?.content);
-  if (contentDelta) return contentDelta;
-
-  if (eventName.includes('delta')) {
-    const anyDelta = findStringByKey(data, ['text', 'content', 'output_text', 'delta']);
-    if (anyDelta) return anyDelta;
-  }
-
-  if (eventName.includes('agent.message') || eventName.includes('assistant.message') || data.type === 'agent.message') {
-    const full = extractFullText(data);
+  if (ev.includes('agent.message') || ev.includes('assistant.message') || sseEvent.event === 'agent.message') {
+    const full =
+      str(data.text) || str(data.content?.text) || str(data.message?.text) ||
+      str(data.message?.content?.text) || str(data.event?.text) || str(data.event?.content?.text) ||
+      extractFromContentArray(data.content || data.message?.content || data.event?.content);
     if (!full) return '';
-    if (state.lastFullText && full.startsWith(state.lastFullText)) {
-      const delta = full.slice(state.lastFullText.length);
-      state.lastFullText = full;
-      return delta;
+    // 与已流式输出的 delta 文本对齐，防止终态全量消息重复输出
+    const prev = state.emitted || '';
+    if (id) (state.completed ||= new Set()).add(id);
+    else {
+      if (state.fullTextsSeen?.has(full)) return '';
+      (state.fullTextsSeen ||= new Set()).add(full);
     }
-    if (state.fullTextsSeen?.has(full)) return '';
-    state.fullTextsSeen ||= new Set();
-    state.fullTextsSeen.add(full);
-    state.lastFullText = full;
-    return full;
+    state.emitted = full;
+    return full.startsWith(prev) ? full.slice(prev.length) : full;
   }
 
   return '';
 }
 
-export function isQoderIdleEvent(sseEvent) {
-  const eventName = String(sseEvent?.event || '').toLowerCase();
-  const type = String(sseEvent?.json?.type || '').toLowerCase();
-  const status = String(sseEvent?.json?.status || '').toLowerCase();
-  return eventName === 'session.status_idle' || type === 'session.status_idle' || status === 'idle';
+export function isQoderIdleEvent({ event, json } = {}) {
+  const type = lower(json?.type || event);
+  return type === 'session.status_idle' || (!type.startsWith('session.thread_') && lower(json?.status) === 'idle');
 }
 
-export function isQoderRunningEvent(sseEvent) {
-  const eventName = String(sseEvent?.event || '').toLowerCase();
-  const type = String(sseEvent?.json?.type || '').toLowerCase();
-  const status = String(sseEvent?.json?.status || '').toLowerCase();
-  return eventName === 'session.status_running' || type === 'session.status_running' || status === 'running' || status === 'rescheduling';
+export function isQoderRunningEvent({ event, json } = {}) {
+  const type = lower(json?.type || event);
+  const status = lower(json?.status);
+  return type === 'session.status_running' || type === 'session.status_rescheduled' ||
+    (!type.startsWith('session.thread_') && (status === 'running' || status === 'rescheduling'));
 }
 
 export function extractQoderError(sseEvent) {
-  const eventName = String(sseEvent?.event || '').toLowerCase();
+  const ev = sseEvent?.event;
   const data = sseEvent?.json ?? sseEvent?.data;
-  if (!eventName.includes('error') && String(data?.type || '').toLowerCase() !== 'session.error') return null;
-  if (typeof data === 'string') return data;
-  return data?.error?.message || data?.message || JSON.stringify(data);
-}
-
-function normalizeRole(role) {
-  const raw = String(role || 'user').toLowerCase();
-  if (raw === 'developer') return 'Developer';
-  if (raw === 'system') return 'System';
-  if (raw === 'assistant') return 'Assistant';
-  if (raw === 'tool') return 'Tool';
-  return 'User';
+  const type = lower(data?.type);
+  const name = lower(ev);
+  if (name === 'session.deleted' || type === 'session.deleted') return 'Qoder session deleted';
+  if (name === 'session.status_terminated' || type === 'session.status_terminated') return 'Qoder session terminated';
+  if (name !== 'error' && name !== 'session.error' && type !== 'session.error' && type !== 'error') return null;
+  if (data?.error?.retry_status?.type === 'retrying') return null;
+  if (typeof data === 'string') return data || 'Qoder error';
+  return data?.error?.message || data?.message || JSON.stringify(data) || 'Qoder error';
 }
 
 export function contentToText(content) {
   if (content == null) return '';
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
-    return content.map((part) => {
-      if (typeof part === 'string') return part;
-      if (!part || typeof part !== 'object') return '';
-      if (typeof part.text === 'string') return part.text;
-      if (typeof part.content === 'string') return part.content;
-      if (part.type === 'image_url') return `[image: ${part.image_url?.url || 'attached'}]`;
-      if (part.type === 'input_image') return `[image: ${part.image_url || part.file_id || 'attached'}]`;
-      return '';
-    }).filter(Boolean).join('\n');
+    const out = [];
+    for (const part of content) {
+      if (typeof part === 'string') { if (part) out.push(part); continue; }
+      if (!part || typeof part !== 'object') continue;
+      if (typeof part.text === 'string' && part.text) out.push(part.text);
+      else if (typeof part.content === 'string' && part.content) out.push(part.content);
+      else if (part.type === 'image_url') out.push(`[image: ${part.image_url?.url || 'attached'}]`);
+      else if (part.type === 'input_image') out.push(`[image: ${part.image_url || part.file_id || 'attached'}]`);
+    }
+    return out.join('\n');
   }
-  if (typeof content === 'object') {
-    if (typeof content.text === 'string') return content.text;
-    if (typeof content.content === 'string') return content.content;
-  }
-  return '';
+  return typeof content === 'object' ? (str(content.text) || str(content.content)) : '';
 }
 
-function extractFullText(data) {
-  for (const path of FULL_TEXT_PATHS) {
-    const value = getPath(data, path);
-    if (typeof value === 'string' && value) return value;
-  }
-  return extractFromContentArray(data?.content || data?.message?.content || data?.event?.content) || '';
-}
+const str = (v) => (typeof v === 'string' && v ? v : '');
+const lower = (v) => (typeof v === 'string' ? v.toLowerCase() : '');
 
 function extractFromContentArray(value) {
   if (!Array.isArray(value)) return '';
-  return value.map((part) => {
-    if (typeof part === 'string') return part;
-    if (!part || typeof part !== 'object') return '';
-    return part.text || part.output_text || part.content || '';
-  }).filter(Boolean).join('');
-}
-
-function getPath(obj, path) {
-  let cur = obj;
-  for (const key of path) {
-    if (!cur || typeof cur !== 'object') return undefined;
-    cur = cur[key];
+  let out = '';
+  for (const p of value) {
+    if (typeof p === 'string') out += p;
+    else if (p && typeof p === 'object') out += str(p.text) || str(p.output_text) || str(p.content);
   }
-  return cur;
+  return out;
 }
 
 function findStringByKey(value, keys) {
-  if (!value || typeof value !== 'object') return '';
-  for (const key of keys) {
-    if (typeof value[key] === 'string' && value[key]) return value[key];
-  }
-  for (const child of Object.values(value)) {
-    if (child && typeof child === 'object') {
-      const found = findStringByKey(child, keys);
-      if (found) return found;
-    }
+  const stack = [value];
+  while (stack.length) {
+    const item = stack.pop();
+    if (!item || typeof item !== 'object') continue;
+    for (const key of keys) if (str(item[key])) return item[key];
+    const children = Object.values(item);
+    for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
   }
   return '';
-}
-
-function looksLikeStatus(value) {
-  return value.includes('status') || value.includes('heartbeat');
-}
-
-function looksLikeControl(value) {
-  return ['idle', 'running', 'rescheduling', 'terminated'].includes(String(value).toLowerCase());
 }

@@ -1,8 +1,21 @@
-import { decodeSseData, parseSseChunk } from './sse.js';
+import { createSseParser, decodeSseData } from './sse.js';
 import { extractQoderError, extractTextDelta, isQoderIdleEvent, isQoderRunningEvent } from './openai.js';
 
+function requestSignal(signal, timeoutMs) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  if (!signal) return timeout;
+  if (signal.aborted) return signal;
+  if (AbortSignal.any) return AbortSignal.any([signal, timeout]);
+
+  const controller = new AbortController();
+  for (const source of [signal, timeout]) {
+    source.addEventListener('abort', () => controller.abort(source.reason), { signal: controller.signal });
+  }
+  return controller.signal;
+}
+
 export class QoderClient {
-  constructor({ baseUrl, accessToken, fetchImpl = globalThis.fetch, requestTimeoutMs = 600000 }) {
+  constructor({ baseUrl, accessToken, fetchImpl = globalThis.fetch, requestTimeoutMs = 600_000 }) {
     this.baseUrl = String(baseUrl || '').replace(/\/+$/, '');
     this.accessToken = accessToken || '';
     this.fetch = fetchImpl;
@@ -15,174 +28,122 @@ export class QoderClient {
     if (typeof this.fetch !== 'function') throw new Error('fetch is not available in this Node runtime');
   }
 
-  async createSession(modelSpec, { title, metadata } = {}) {
-    this.assertReady();
+  async createSession(modelSpec, { title, metadata, signal } = {}) {
     if (!modelSpec?.agentId) throw new Error(`model ${modelSpec?.modelId || ''} is missing agentId`);
     if (!modelSpec?.environmentId) throw new Error(`model ${modelSpec?.modelId || ''} is missing environmentId`);
 
     const agent = { id: modelSpec.agentId, type: 'agent' };
-    if (modelSpec.agentVersion !== undefined && modelSpec.agentVersion !== null && modelSpec.agentVersion !== '') {
+    if (modelSpec.agentVersion != null && modelSpec.agentVersion !== '') {
       agent.version = Number(modelSpec.agentVersion);
+      if (!Number.isSafeInteger(agent.version) || agent.version <= 0) throw new Error('Invalid Qoder agent version');
     }
 
-    const body = {
-      agent,
-      environment_id: modelSpec.environmentId,
-      title: title || modelSpec.title || `Qoder proxy: ${modelSpec.modelId}`,
-      metadata: {
-        via: 'qoder-proxy-api',
-        model: modelSpec.modelId,
-        ...(modelSpec.metadata || {}),
-        ...(metadata || {}),
+    const json = await this.requestJson('/sessions', {
+      method: 'POST',
+      signal,
+      body: {
+        agent,
+        environment_id: modelSpec.environmentId,
+        title: title || modelSpec.title || `Qoder proxy: ${modelSpec.modelId}`,
+        metadata: { via: 'qoder-proxy-api', model: modelSpec.modelId, ...(modelSpec.metadata || {}), ...(metadata || {}) },
       },
-    };
-
-    const json = await this.requestJson('/sessions', { method: 'POST', body });
+    });
     return json?.id || json?.data?.id || json?.session?.id;
   }
 
-  async sendUserMessage(sessionId, text) {
-    this.assertReady();
-    const content = [{ type: 'text', text: text || ' ' }];
+  sendUserMessage(sessionId, text, signal) {
     return this.requestJson(`/sessions/${encodeURIComponent(sessionId)}/events`, {
       method: 'POST',
-      body: { events: [{ type: 'user.message', content }] },
+      body: { events: [{ type: 'user.message', content: [{ type: 'text', text: text || ' ' }] }] },
+      signal,
     });
   }
 
   async archiveSession(sessionId) {
     if (!sessionId) return;
-    try {
-      await this.requestJson(`/sessions/${encodeURIComponent(sessionId)}/archive`, { method: 'POST' });
-    } catch {
-      // Archival is best-effort for ephemeral compatibility calls.
-    }
+    try { await this.requestJson(`/sessions/${encodeURIComponent(sessionId)}/archive`, { method: 'POST' }); } catch {}
   }
 
-  async latestEventId(sessionId) {
-    try {
-      const json = await this.requestJson(`/sessions/${encodeURIComponent(sessionId)}/events?limit=1&order=desc`, { method: 'GET' });
-      const events = Array.isArray(json?.data) ? json.data : [];
-      return events[0]?.id || '';
-    } catch {
-      return '';
-    }
+  async latestEventId(sessionId, signal) {
+    const json = await this.requestJson(`/sessions/${encodeURIComponent(sessionId)}/events?limit=1&order=desc`, { signal });
+    const id = json?.data?.[0]?.id;
+    if (typeof id !== 'string' || !id.trim()) throw new Error('Missing latest Qoder event id');
+    return id;
   }
 
-  async runTurn({ sessionId, prompt, onDelta, signal }) {
-    this.assertReady();
-    const lastEventId = await this.latestEventId(sessionId);
-    await this.sendUserMessage(sessionId, prompt);
+  async runTurn({ sessionId, prompt, onDelta, signal, isNewSession = false }) {
+    const lastEventId = isNewSession ? '' : await this.latestEventId(sessionId, signal);
+    const sent = await this.sendUserMessage(sessionId, prompt, signal);
+    const cursor = sent?.data?.[0]?.id || lastEventId;
 
     let output = '';
     let started = false;
-    const extractionState = { fullTextsSeen: new Set() };
+    const state = {};
 
-    for await (const event of this.streamEvents(sessionId, signal, lastEventId)) {
+    for await (const event of this.streamEvents(sessionId, signal, cursor, !!onDelta)) {
+      if (event.data === '[DONE]') return output;
       const qoderError = extractQoderError(event);
       if (qoderError) throw new Error(qoderError);
+      if (isQoderRunningEvent(event)) { started = true; continue; }
 
-      if (isQoderRunningEvent(event)) {
-        started = true;
-        continue;
-      }
-
-      const delta = extractTextDelta(event, extractionState);
-      if (delta && (started || String(event.event || '').includes('agent.message'))) {
+      const delta = extractTextDelta(event, state);
+      if (delta) {
         started = true;
         output += delta;
         if (onDelta) onDelta(delta, event);
       }
-
-      if (started && isQoderIdleEvent(event)) {
-        return output;
-      }
+      if ((started || cursor) && isQoderIdleEvent(event)) return output;
     }
-
-    return output;
+    throw new Error('Qoder stream ended before session.status_idle');
   }
 
-  async *streamEvents(sessionId, signal, lastEventId = '') {
+  async *streamEvents(sessionId, signal, lastEventId = '', incremental = false) {
     const headers = { accept: 'text/event-stream' };
     if (lastEventId) headers['last-event-id'] = lastEventId;
-    const response = await this.request(`/sessions/${encodeURIComponent(sessionId)}/events/stream`, {
-      method: 'GET',
-      headers,
-      signal,
-    });
-
+    const query = incremental ? '?event_deltas[]=agent.message' : '';
+    const response = await this.request(`/sessions/${encodeURIComponent(sessionId)}/events/stream${query}`, { headers, signal });
     const decoder = new TextDecoder();
-    let remainder = '';
-    for await (const chunk of response.body) {
-      const { events, remainder: nextRemainder } = parseSseChunk(remainder, decoder.decode(chunk, { stream: true }));
-      remainder = nextRemainder;
-      for (const rawEvent of events) {
-        const json = decodeSseData(rawEvent.data);
-        yield { ...rawEvent, json };
-      }
-    }
+    const parser = createSseParser();
 
-    if (remainder.trim()) {
-      const { events } = parseSseChunk('', `${remainder}\n\n`);
-      for (const rawEvent of events) {
-        const json = decodeSseData(rawEvent.data);
-        yield { ...rawEvent, json };
-      }
+    for await (const chunk of response.body) {
+      for (const raw of parser.push(decoder.decode(chunk, { stream: true }))) yield { ...raw, json: decodeSseData(raw.data) };
     }
+    const tail = parser.push(decoder.decode());
+    for (const raw of tail.concat(parser.flush())) yield { ...raw, json: decodeSseData(raw.data) };
   }
 
-  async requestJson(path, { method = 'GET', body, headers = {}, signal } = {}) {
-    const response = await this.request(path, { method, body, headers, signal });
-    const text = await response.text();
+  async requestJson(path, options = {}) {
+    const text = await (await this.request(path, options)).text();
     if (!text) return {};
-    try {
-      return JSON.parse(text);
-    } catch (error) {
-      throw new Error(`Qoder returned non-JSON response: ${text.slice(0, 300)}`);
-    }
+    try { return JSON.parse(text); } catch { throw new Error('Qoder returned non-JSON response'); }
   }
 
   async request(path, { method = 'GET', body, headers = {}, signal } = {}) {
     this.assertReady();
-    const controller = signal ? null : new AbortController();
-    const timeout = controller ? setTimeout(() => controller.abort(), this.requestTimeoutMs) : null;
-    const url = `${this.baseUrl}${path}`;
     const init = {
       method,
-      headers: {
-        authorization: `Bearer ${this.accessToken}`,
-        ...headers,
-      },
-      signal: signal || controller?.signal,
+      headers: { authorization: `Bearer ${this.accessToken}`, ...headers },
+      signal: requestSignal(signal, this.requestTimeoutMs),
     };
     if (body !== undefined) {
       init.headers['content-type'] = 'application/json';
       init.body = JSON.stringify(body);
     }
 
-    let response;
-    try {
-      response = await this.fetch(url, init);
-    } finally {
-      if (timeout) clearTimeout(timeout);
-    }
-
+    const response = await this.fetch(`${this.baseUrl}${path}`, init);
     if (!response.ok) {
-      let details = '';
-      try {
-        details = await response.text();
-      } catch {
-        details = response.statusText || '';
-      }
-      throw new Error(`Qoder HTTP ${response.status}: ${details.slice(0, 500)}`);
+      await response.body?.cancel?.().catch(() => {});
+      throw new Error(`Qoder HTTP ${response.status}`);
     }
     return response;
   }
 }
 
 export class SessionStore {
-  constructor({ ttlMs = 2 * 60 * 60 * 1000 } = {}) {
+  constructor({ ttlMs = 7_200_000, maxEntries = 1000, now = Date.now } = {}) {
     this.ttlMs = ttlMs;
+    this.maxEntries = maxEntries;
+    this.now = now;
     this.sessions = new Map();
   }
 
@@ -190,20 +151,25 @@ export class SessionStore {
     if (!key) return null;
     const entry = this.sessions.get(key);
     if (!entry) return null;
-    if (Date.now() - entry.updatedAt > this.ttlMs) {
-      this.sessions.delete(key);
-      return null;
-    }
-    entry.updatedAt = Date.now();
+    const ts = this.now();
+    if (ts - entry.updatedAt > this.ttlMs) { this.sessions.delete(key); return null; }
+    this.sessions.delete(key);
+    entry.updatedAt = ts;
+    this.sessions.set(key, entry);
     return entry.sessionId;
   }
 
   set(key, sessionId) {
-    if (!key || !sessionId) return;
-    this.sessions.set(key, { sessionId, updatedAt: Date.now() });
+    if (!key || !sessionId || this.maxEntries <= 0) return;
+    const ts = this.now();
+    this.sessions.delete(key);
+    for (const [k, entry] of this.sessions) {
+      if (ts - entry.updatedAt > this.ttlMs) this.sessions.delete(k);
+      else break;
+    }
+    if (this.sessions.size >= this.maxEntries) this.sessions.delete(this.sessions.keys().next().value);
+    this.sessions.set(key, { sessionId, updatedAt: ts });
   }
 
-  delete(key) {
-    this.sessions.delete(key);
-  }
+  delete(key) { this.sessions.delete(key); }
 }
