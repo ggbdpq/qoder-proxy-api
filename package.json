@@ -1,19 +1,11 @@
 {
-  "name": "qoder-proxy-api",
-  "version": "0.1.0",
+  "name": "qoder-proxy-api-workspace",
   "private": true,
   "type": "module",
-  "description": "OpenAI-compatible local proxy for Qoder Cloud Agents, optimized for CC Switch first.",
-  "bin": {
-    "qoder-proxy-api": "./src/index.js"
-  },
   "scripts": {
-    "start": "node ./src/index.js",
-    "test": "node --test",
-    "setup:qoder": "node ./scripts/setup-qoder.mjs"
+    "test": "pnpm -r test",
+    "check": "pnpm -r check",
+    "format:check": "pnpm -r format:check"
   },
-  "engines": {
-    "node": ">=18.17"
-  },
-  "license": "UNLICENSED"
+  "packageManager": "pnpm@12.6.0"
 }

@@ -1,251 +1,119 @@
 # qoder-proxy-api
 
-`qoder-proxy-api` 是一个本地兼容层：下游暴露 OpenAI/Anthropic 风格接口，上游调用 Qoder Cloud Agents。优先目标是 CC Switch，其次 Cockpit Tools，最后 CLIProxyAPI。
+[![CI](https://github.com/ggbdpq/qoder-proxy-api/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/ggbdpq/qoder-proxy-api/actions/workflows/ci.yml) ![Node](https://img.shields.io/badge/node-%E2%89%A524.21-339933?logo=node.js&logoColor=white) ![dependencies](https://img.shields.io/badge/runtime%20dependencies-0-brightgreen) ![License](https://img.shields.io/badge/license-MIT-blue)
 
-它不是 Qoder 桌面端登录态抓取器，也不复用 cookie；只走 Qoder 官方 PAT/SAT 对应的 Cloud Agents API。
+本地多 Provider 协议网关：下游暴露 OpenAI Chat / Responses 与 Anthropic Messages 兼容 API（支持流式），上游适配三条互相隔离的 Qoder 链路。
 
-> **定位声明**：本项目为个人**学习研究**用途——通过公开的 Cloud Agents API 理解协议兼容层
-> （OpenAI Chat Completions / Responses / Anthropic Messages）的适配设计。与 Qoder 官方
-> 无任何关联，接口行为随官方变更可能失效；请遵守 Qoder 服务条款，自行保管令牌。
+> **定位声明**：个人学习研究用途。Gateway / CLI 链路涉及客户端私有协议，行为随官方客户端升级可能失效；与 Qoder 官方无任何关联。请遵守 Qoder 服务条款，自行保管令牌。不实现账号池、额度共享或限流绕过。
 
-## 当前能力
+## What is qoder-proxy-api
 
-- `GET /v1/models`：返回本地模型别名。
-- `POST /v1/chat/completions`：OpenAI Chat Completions 兼容，支持 `stream: true`。
-- `POST /v1/responses`：OpenAI Responses 兼容，支持 `stream: true`。
-- `POST /v1/messages`：Anthropic Messages 最小兼容，支持 `stream: true`，用于 CC Switch / Claude Code 风格客户端优先验证。
-- `GET /health`：本地健康检查和脱敏配置预览。
+它解决的问题：**把三个异构的 Qoder 上游统一成一套标准的 OpenAI / Anthropic 兼容 API**，让 Claude Code、CC Switch、OpenAI SDK 等客户端无需感知上游差异。
 
-## 环境变量
+- 下游协议 ↔ 内部语言 ↔ 上游 Provider 三层解耦：协议适配器只消费 Canonical Event，Provider 适配器只产出 Canonical Event，两者互不感知（依赖方向由 CI 强制）。
+- 显式模型路由是唯一路由策略：别名 → `{ provider, model }`，未命中直通默认 Provider；**没有自动 fallback**，任何上游失败原样报错。
+- 全部离线可验证：89 个测试、fake 上游、无凭证 demo。
 
-最小配置：
+## Architecture
 
-```powershell
-$env:QODER_ACCESS_TOKEN="qoder_pat_or_sat"
-$env:QODER_AGENT_ID="agent_xxx"
-$env:QODER_ENVIRONMENT_ID="env_xxx"
-$env:PROXY_API_KEY="local-dev-key"
-node .\src\index.js
+```text
+OpenAI Chat / Responses / Anthropic Messages
+            │  协议适配器（只消费 Canonical Event）
+            ▼
+   Canonical Request / Event  ←—— Provider Contract
+            │
+            ▼
+     Provider Registry + 显式模型路由
+      /           |              Gateway      CLI        Cloud Agents
+（默认）   （qodercli 子进程）  （官方 PAT + Cloud API）
 ```
 
-可选配置：
+### Design Decisions
 
-| 变量 | 默认值 | 说明 |
-|---|---:|---|
-| `HOST` | `127.0.0.1` | 监听地址 |
-| `PORT` / `QODER_PROXY_PORT` | `8320` | 监听端口 |
-| `QODER_API_BASE_URL` | `https://api.qoder.com/api/v1/cloud` | Qoder Cloud Agents API base |
-| `QODER_MODEL_ID` / `QODER_DEFAULT_MODEL` | `qoder-agent-default` | 单模型模式下的本地模型名 |
-| `QODER_AGENT_VERSION` | 空 | 固定 Agent 版本 |
-| `QODER_MODEL_MAP` | 空 | JSON 对象，多模型映射 |
-| `QODER_ARCHIVE_EPHEMERAL` | `true` | 无 session key 请求完成后归档 Qoder Session |
-| `QODER_SESSION_TTL_MS` | `7200000` | `x-qoder-session-id` 复用缓存时长 |
+- **为什么需要 Canonical Contract，而不是做三个直接转换器？** 三个上游的事件形状、认证方式、错误语义完全不同；先归一到 Canonical Event，下游序列化器只需消费一种语言，新增 Provider 时也不碰协议层（adapter boundary 由 `scripts/architectureCheck.ts` 在 CI 强制）。
+- **别人如何确认没有伪造兼容？** 协议形状由 characterization golden 与 provider 合同套件锁定，fixtures 是真实 SSE 抓包，`pnpm test` 离线可复现；每个能力声明的证据指针见 [docs/06-测试与验证矩阵](docs/06-测试与验证矩阵.md)。
+- **未来增加第四 Provider 怎么做？** 实现 `QoderProvider` 合同（capabilities / listModels / stream），注册进 Registry，加一条显式路由——协议层与 server 层零改动。Provider 私有协议细节不离开各自目录。
 
-多模型示例：
+## Quick Demo（无凭证，30 秒）
 
-```powershell
-$env:QODER_MODEL_MAP='{
-  "qoder-cc": {"agentId":"agent_xxx","environmentId":"env_xxx","agentVersion":1},
-  "qoder-coding": {"agentId":"agent_yyy","environmentId":"env_yyy"}
+```bash
+pnpm install && pnpm demo
+```
+
+三条链路的上游替换为本地 fake（复用 `test/fixtures` 的真实 SSE 抓包），server、协议序列化与模型路由走的都是生产代码路径；自动向三个下游端点各发一路流式请求并原样打印 wire。不需要 Qoder 账号，不需要任何 API Key。
+
+## Compatibility Matrix
+
+|          | `gateway`（默认）                       | `cli`                        | `cloudAgents`                   |
+| -------- | --------------------------------------- | ---------------------------- | ------------------------------- |
+| 上游     | Qoder Client Gateway 私有协议           | 本地 `qodercli` 子进程       | Cloud Agents 官方 API           |
+| 认证     | `QODER_GATEWAY_PAT` → jobToken → Bearer | 复用 `qodercli login` 登录态 | `QODER_ACCESS_TOKEN`（PAT/SAT） |
+| 流式     | SSE（原生）                             | stream-json（JSONL）         | SSE                             |
+| Tools    | OpenAI 风格原生通道（未真机验证）       | 显式不支持                   | 显式不支持                      |
+| Thinking | `reasoning_content`（未真机验证）       | reasoning part               | 显式不支持                      |
+| 模型     | 动态目录 + 兜底表                       | CLI model level              | `QODER_MODEL_MAP` 别名          |
+| 成熟度   | **实验性**（逆向协议，随时漂移）        | 依赖本机 CLI 版本            | 已验证（v0.1 起）               |
+
+各能力的验证分级（verified / fixture verified / experimental / unverified）与逐格证据索引见 [docs/06-测试与验证矩阵](docs/06-测试与验证矩阵.md)。三条链路的账号体系、额度来源、模型语义完全隔离：**没有 Provider 自动 fallback**，失败直接返回清晰错误。
+
+## 下游接口（三条链路共用）
+
+- `GET /v1/models`：统一 Model Registry 聚合各 Provider 的模型。
+- `POST /v1/chat/completions`：OpenAI Chat，支持 `stream: true`。
+- `POST /v1/responses`：OpenAI Responses，支持 `stream: true`。
+- `POST /v1/messages`：Anthropic Messages，供 CC Switch / Claude Code 使用。
+- `GET /health`：脱敏配置预览（不出 secret）。
+
+鉴权：配置了 `PROXY_API_KEY` 时，下游请求必须带 `Authorization: Bearer <key>`。`PROXY_API_KEY` 与 Qoder 凭证永久分离，互不复用。
+
+## 运行与配置
+
+```bash
+npm start                    # gateway（默认；需要 QODER_GATEWAY_PAT）
+npm run start:cli            # qodercli 子进程
+npm run start:cloud-agents   # Cloud Agents
+```
+
+默认监听 `http://127.0.0.1:8320`（只绑定 loopback，`HOST`/`PORT` 可覆盖）。
+
+- **gateway**：`QODER_GATEWAY_PAT` 必填（缺失 fail fast）；模型名用动态目录 display name，缺省走 `is_default` 项。**实验性**：协议形状级验证（假上游 + 差分 golden），未真实账号端到端验证；协议漂移时首先怀疑 tools / thinking。
+- **cli**：前置 `qodercli login`；每次请求独立子进程，不经 shell；Windows npm shim 限制见 [docs/02-三-provider-链路](docs/02-三-provider-链路.md)。
+- **cloudAgents**：`QODER_ACCESS_TOKEN` + `QODER_AGENT_ID` + `QODER_ENVIRONMENT_ID`；`npm run setup:cloudAgents` 可自动初始化；多模型用 `QODER_MODEL_MAP`。会话复用与归档语义见 docs/02。
+- 环境变量全表与配置细节：[docs/02-三-provider-链路](docs/02-三-provider-链路.md)。
+
+## 显式模型路由
+
+```bash
+QODER_MODEL_ROUTES='{
+  "qoder-cc":    {"provider": "cloudAgents", "model": "qoder-cc"},
+  "qoder-cli-u": {"provider": "cli",         "model": "ultimate"},
+  "qoder-qwen":  {"provider": "gateway",     "model": "Qwen3.7-Max"}
 }'
 ```
 
+规则与语义（含 server 层应用点）：[docs/04-模型路由](docs/04-模型路由.md)。
 
-## 本地部署
+## Testing
 
-一次性初始化 Qoder 账号配置，会自动获取/创建默认 Environment 和 `qoder-proxy-agent`，并把结果写入被 git 忽略的 `.env`：
-
-```powershell
-$env:QODER_ACCESS_TOKEN="pt_xxx"
-npm run setup:qoder
-Remove-Item Env:QODER_ACCESS_TOKEN
-npm start
+```bash
+pnpm test
 ```
 
-启动后本地服务地址：`http://127.0.0.1:8320`。
+89 个用例，全部离线：characterization（v0.1 行为冻结）、provider 合同套件、协议 golden、差分校验（codec 对 Python 参考实现、cloudAgents 对 legacy runTurn）、故障注入（上游 500/401、malformed SSE、流中错误、abort、超时、空 body、非零退出）、路由集成与对抗审查闭环。真实凭证的 live smoke 入口在 `test/live/gatewayLive.ts`（输出全程脱敏，默认不运行）。
 
-## 学习指南：三个 Qoder 配置怎么来
+## Limitations
 
-这三个值都来自 Qoder Cloud Agents API，不来自 CC Switch，也不是 Claude Code 的配置项。
+- Gateway 全链路 **experimental**：协议逆向而来，随时漂移；tools / thinking 未真机验证。
+- 模型目录拉取失败静默兜底（可观测性缺口，已知）。
+- malformed SSE 的 raw-text 泄漏为 v0.1 已知 wart（characterization 锁定）。
+- 不实现：账号池、额度共享、限流绕过、多租户、数据库、Web 控制台。
 
-| 变量 | 来源 | 用途 |
-|---|---|---|
-| `QODER_ACCESS_TOKEN` | Qoder Console 创建的 PAT，或组织 Service Account 换出来的 SAT | 代理访问 Qoder 上游 API 的凭证 |
-| `QODER_ENVIRONMENT_ID` | Cloud Agents Environment 的 `id`，形如 `env_xxx` | Qoder 会话运行在哪个云环境里 |
-| `QODER_AGENT_ID` | Cloud Agents Agent 的 `id`，形如 `agent_xxx` | Qoder 会话使用哪个 Agent 定义、模型和工具集 |
+完整分级与证据：[docs/06-测试与验证矩阵](docs/06-测试与验证矩阵.md)。
 
-### 我刚才实际做了什么
+## Docs
 
-本仓库的 `npm run setup:qoder` 跑的是 `scripts/setup-qoder.mjs`，逻辑很短：
-
-1. 读取 `QODER_ACCESS_TOKEN`。
-2. `GET https://api.qoder.com/api/v1/cloud/environments`：有 Environment 就用名为 `default` 的，否则用第一个。
-3. 如果没有 Environment，就 `POST /environments` 创建 `{ "name": "default" }`，得到 `QODER_ENVIRONMENT_ID`。
-4. `GET https://api.qoder.com/api/v1/cloud/agents`：有名为 `qoder-proxy-agent` 的 Agent 就用它，否则用第一个。
-5. 如果没有 Agent，就 `POST /agents` 创建一个 `model: "ultimate"`、带 Bash/Read/Write/Edit/Glob/Grep/WebFetch/WebSearch 工具的 Agent，得到 `QODER_AGENT_ID`。
-6. 生成本地 `PROXY_API_KEY`，把四个值写进 `.env`。
-
-`.env` 只给本地代理使用；CC Switch 只填 `.env` 里的 `PROXY_API_KEY`，不要填 Qoder PAT。
-
-### 手动获取 `QODER_ENVIRONMENT_ID`
-
-```powershell
-$env:QODER_API_BASE_URL = "https://api.qoder.com"
-$headers = @{ Authorization = "Bearer $env:QODER_ACCESS_TOKEN" }
-$jsonHeaders = @{
-  Authorization = "Bearer $env:QODER_ACCESS_TOKEN"
-  "Content-Type" = "application/json"
-}
-
-$envList = Invoke-RestMethod "$env:QODER_API_BASE_URL/api/v1/cloud/environments" -Headers $headers
-$envList.data | Select-Object id, name
-```
-
-如果列表为空，创建一个默认环境：
-
-```powershell
-$body = @{ name = "default" } | ConvertTo-Json
-$createdEnv = Invoke-RestMethod "$env:QODER_API_BASE_URL/api/v1/cloud/environments" `
-  -Method Post `
-  -Headers $jsonHeaders `
-  -Body $body
-
-$env:QODER_ENVIRONMENT_ID = $createdEnv.id
-$env:QODER_ENVIRONMENT_ID
-```
-
-### 手动获取 `QODER_AGENT_ID`
-
-```powershell
-$agentList = Invoke-RestMethod "$env:QODER_API_BASE_URL/api/v1/cloud/agents" -Headers $headers
-$agentList.data | Select-Object id, name, model
-```
-
-如果列表为空，创建一个给代理用的 Agent：
-
-```powershell
-$agentBody = @{
-  name = "qoder-proxy-agent"
-  model = "ultimate"
-  system = "You are an efficient programming assistant skilled at writing code and troubleshooting issues."
-  tools = @(
-    @{
-      type = "agent_toolset_20260401"
-      enabled_tools = @("Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebFetch", "WebSearch")
-    }
-  )
-} | ConvertTo-Json -Depth 10
-
-$createdAgent = Invoke-RestMethod "$env:QODER_API_BASE_URL/api/v1/cloud/agents" `
-  -Method Post `
-  -Headers $jsonHeaders `
-  -Body $agentBody
-
-$env:QODER_AGENT_ID = $createdAgent.id
-$env:QODER_AGENT_ID
-```
-
-### 写入本地 `.env`
-
-```powershell
-@"
-QODER_ACCESS_TOKEN=$env:QODER_ACCESS_TOKEN
-QODER_AGENT_ID=$env:QODER_AGENT_ID
-QODER_ENVIRONMENT_ID=$env:QODER_ENVIRONMENT_ID
-PROXY_API_KEY=local-dev-key
-HOST=127.0.0.1
-PORT=8320
-QODER_MODEL_ID=qoder-agent-default
-"@ | Set-Content -LiteralPath .env -Encoding UTF8
-```
-
-### 验证配置是否可用
-
-```powershell
-npm start
-
-$headers = @{ Authorization = "Bearer local-dev-key"; "Content-Type" = "application/json" }
-Invoke-RestMethod http://127.0.0.1:8320/health -Headers $headers
-Invoke-RestMethod http://127.0.0.1:8320/v1/chat/completions `
-  -Headers $headers `
-  -Method Post `
-  -Body '{"model":"qoder-agent-default","messages":[{"role":"user","content":"只回复 OK"}]}'
-```
-## CC Switch 配置优先路径
-
-优先使用 Anthropic-compatible / Claude-compatible 自定义供应商：
-
-- Base URL: `http://127.0.0.1:8320`
-- API Key: `PROXY_API_KEY` 的值，例如 `local-dev-key`
-- Model: `qoder-agent-default` 或 `QODER_MODEL_MAP` 中的别名
-- Endpoint: `/v1/messages`
-
-如果 CC Switch 只提供 OpenAI-compatible 自定义供应商：
-
-- Base URL: `http://127.0.0.1:8320/v1`
-- API Key: `PROXY_API_KEY` 的值
-- Model: `qoder-agent-default`
-- Endpoint: `/chat/completions` 或 `/responses`
-
-## Cockpit Tools 配置路径
-
-按 OpenAI-compatible provider 配置：
-
-- Base URL: `http://127.0.0.1:8320/v1`
-- API Key: `PROXY_API_KEY` 的值
-- Model: `qoder-agent-default`
-
-## CLIProxyAPI 接入样例
-
-在 CLIProxyAPI 的 `openai-compatibility` 中把本代理作为上游：
-
-```yaml
-openai-compatibility:
-  - name: qoder-proxy
-    base-url: http://127.0.0.1:8320/v1
-    api-key-entries:
-      - api-key: local-dev-key
-    models:
-      - name: qoder-agent-default
-        alias: qoder-agent-default
-```
-
-## 验证
-
-```powershell
-npm test
-
-$headers = @{ Authorization = "Bearer local-dev-key"; "Content-Type" = "application/json" }
-Invoke-RestMethod http://127.0.0.1:8320/v1/models -Headers $headers
-Invoke-RestMethod http://127.0.0.1:8320/v1/chat/completions -Headers $headers -Method Post -Body '{"model":"qoder-agent-default","messages":[{"role":"user","content":"hello"}]}'
-```
-
-## 限制
-
-- 当前是 Agent-to-API 兼容层，不是低延迟原生模型 API。
-- 工具调用/function calling 暂未翻译；复杂 Claude Code 工具协议要在 CC Switch 真机请求中继续补齐。
-- Qoder 真实 SSE 事件若新增字段，`src/openai.js` 的事件提取器需要按样本扩展。
-
-## 扩展方向（学习研究路线）
-
-按"体感收益 ÷ 成本"排序，逐项对应上面的「限制」：
-
-1. **function calling 协议翻译**：把下游 tools/tool_calls 翻译成 Qoder Agent 的工具协议，
-   打通 Claude Code 的完整工具回路——当前最大的功能缺口。
-2. **SSE 事件提取器样本化**：每遇到一种新的 Qoder SSE 事件，往 `src/openai.js` 的
-   提取器加一个用例并配 fixtures（`examples/` 已留目录），测试驱动扩展。
-3. **彩色 diff 与流式 Usage**：`/v1/chat/completions` 流式尾部补 usage 事件；
-   Responses 接口对齐官方字段。
-4. **多模型路由打磨**：`QODER_MODEL_MAP` 多模型下按请求模型名路由不同 Agent，
-   并支持 per-model 会话策略。
-5. **部署形态**：Dockerfile + docker-compose（.env 挂载），验证 `HOST=0.0.0.0`
-   场景下的安全边界。
-
-欢迎按上面的路线提 issue / PR；学习研究用途，随意 fork 与魔改。
+架构、协议适配、路由语义、流与错误、验证矩阵、提交约定：[docs/00-架构总览](docs/00-架构总览与依赖方向.md) 起 8 篇（v0.2.2 校准）。版本变更史：[CHANGELOG](CHANGELOG.md)。提交与分支约定见 docs/07。
 
 ## License
 
 [MIT](LICENSE) © 2026 ggbdpq
-
-
-
