@@ -1,3 +1,4 @@
+import type { ProviderEvent } from "../../../src/core/events.ts";
 // WP1 出口映射：thinking-tools.sse 经真实 GatewayProvider normalize → 三个出口（流式 + 非流式）。
 // 期望值按 WP1 映射表手写；纯文本路径由 characterization golden 兜住逐字节不变。
 import test from "node:test";
@@ -17,7 +18,7 @@ import { createFakeGateway } from "../../helpers/fakeGateway.ts";
 type Handler = (args: ProtocolHandlerArgs) => Promise<void>;
 const MODEL = "Qwen3.7-Max";
 
-async function call(handler: Handler, body: Record<string, unknown>) {
+async function call(handler: Handler, body: Record<string, unknown>, events?: ProviderEvent[]) {
   const fake = createFakeGateway({ sseFixture: "thinking-tools.sse" });
   fake.listen(0, "127.0.0.1");
   await once(fake, "listening");
@@ -38,7 +39,12 @@ async function call(handler: Handler, body: Record<string, unknown>) {
       body: await readJsonBody(req),
       model: MODEL,
       run: {
-        stream: (request) => provider.stream(request, ctx()),
+        stream: (request) =>
+          events
+            ? (async function* () {
+                yield* events;
+              })()
+            : provider.stream(request, ctx()),
         aggregate: (request) => aggregateStream(provider.stream(request, ctx())),
       },
     });
@@ -136,7 +142,11 @@ test("egress responses stream: reasoning item、message、function_call item 依
   const msg = events.find((e) => e.type === "response.output_text.delta").item_id;
   const fc = { id: "fc_call_1", type: "function_call", call_id: "call_1", name: "get_weather" };
   assert.deepEqual(
-    events.slice(1, -2).map(({ response_id: _, ...e }) => e),
+    events.slice(1, -2).map((e) => {
+      const copy = { ...e };
+      delete copy.response_id;
+      return copy;
+    }),
     [
       {
         type: "response.output_item.added",
@@ -214,7 +224,11 @@ test("egress responses non-stream: output 含 reasoning、message、function_cal
   assert.equal(body.status, "completed");
   assert.equal(body.output_text, "answer");
   assert.deepEqual(
-    body.output.map(({ id: _, ...item }: { id: string }) => item),
+    body.output.map((e: Record<string, unknown>) => {
+      const copy = { ...e };
+      delete copy.id;
+      return copy;
+    }),
     [
       { type: "reasoning", summary: [{ type: "summary_text", text: "let me think" }] },
       {
@@ -285,4 +299,38 @@ test("egress anthropic non-stream: thinking、text、tool_use 块，input 为解
     { type: "text", text: "answer" },
     { type: "tool_use", id: "call_1", name: "get_weather", input: { city: "Hanoi" } },
   ]);
+});
+
+test("多路工具参数可交错到达，各协议应完整还原且只结束一次", async () => {
+  for (const n of [2, 4]) {
+    const events: ProviderEvent[] = [];
+    for (let i = 0; i < n; i++)
+      events.push({ type: "tool.start", index: i, id: "call" + i, name: "tool" + i });
+    for (const fragment of ['{"i":', "value", "}"])
+      for (let i = n - 1; i >= 0; i--)
+        events.push({
+          type: "tool.arguments.delta",
+          index: i,
+          json: fragment === "value" ? String(i) : fragment,
+        });
+    for (let i = n - 1; i >= 0; i--) events.push({ type: "tool.end", index: i });
+    events.push({ type: "message.end", stopReason: "tool_use" });
+    for (const handler of [handleResponses, handleAnthropicMessages, handleChatCompletions]) {
+      const frames = sse(
+        await call(handler, { ...chatBody, ...responsesBody, stream: true }, events),
+      );
+      const args = Array<string>(n).fill("");
+      for (const f of frames) {
+        if (f.type === "response.function_call_arguments.done") args[f.output_index] = f.arguments;
+        if (f.delta?.partial_json) args[f.index] += f.delta.partial_json;
+        for (const tool of f.choices?.[0]?.delta?.tool_calls ?? [])
+          args[tool.index] += tool.function.arguments;
+      }
+      assert.deepEqual(
+        args,
+        Array.from({ length: n }, (_, i) => JSON.stringify({ i })),
+        handler.name,
+      );
+    }
+  }
 });

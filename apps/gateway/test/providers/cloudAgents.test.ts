@@ -89,7 +89,11 @@ test("contract: cloudAgents provider satisfies the provider contract", async () 
 test("cloudAgents: aggregation matches legacy runTurn output (differential)", async () => {
   const { provider, fake, close } = await startProvider();
   try {
-    const legacy = await provider.client.runTurn({ sessionId: "sess_direct", prompt: "hi" });
+    const legacy = await provider.client.runTurn({
+      sessionId: "sess_direct",
+      prompt: "hi",
+      isNewSession: true,
+    });
     const result = await aggregateStream(
       provider.stream(ccRequest(), { requestId: "r1", signal: new AbortController().signal }),
     );
@@ -240,5 +244,21 @@ test("同键并发轮次串行且模型隔离", async () => {
     assert.deepEqual(counts.sort(), [1, 3]);
   } finally {
     close();
+  }
+});
+
+test("复用会话缺少可靠游标时不发送新消息", async () => {
+  for (const data of [[], [{}], [{ id: " " }], null]) {
+    let sent = false;
+    const client = new CloudAgentsClient({
+      baseUrl: "http://fake",
+      accessToken: "test",
+      fetchImpl: async (_, init) => {
+        if (init?.method === "POST") sent = true;
+        return Response.json({ data });
+      },
+    });
+    await assert.rejects(client.runTurn({ sessionId: "old", prompt: "next" }), /history|event id/);
+    assert.equal(sent, false);
   }
 });

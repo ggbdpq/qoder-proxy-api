@@ -9,7 +9,13 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const promptIndex = process.argv.indexOf("-p");
 const prompt = promptIndex >= 0 ? (process.argv[promptIndex + 1] ?? "") : "";
 
-if (prompt.includes("hang")) {
+if (prompt.includes("echo-settings")) {
+  const i = process.argv.indexOf("--model");
+  const text = JSON.stringify([i < 0 ? null : process.argv[i + 1], process.cwd()]);
+  console.log(
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text }] } }),
+  );
+} else if (prompt.includes("hang")) {
   setTimeout(() => process.exit(0), 30000);
 } else if (prompt.includes("exit3")) {
   process.stderr.write("boom: simulated cli failure\n");

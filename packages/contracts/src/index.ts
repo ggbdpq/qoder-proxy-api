@@ -6,7 +6,8 @@ import { z } from "zod";
 export const MemberRef = z.strictObject({ providerId: z.string(), model: z.string() });
 export type MemberRef = z.infer<typeof MemberRef>;
 
-export const keyOf = (m: MemberRef) => `${m.providerId}/${m.model}`;
+export const keyOf = (m: MemberRef) =>
+  `${m.providerId.replaceAll("%", "%25").replaceAll("/", "%2F")}/${m.model}`;
 
 const base = { requestId: z.string(), at: z.number(), seq: z.number().optional() };
 

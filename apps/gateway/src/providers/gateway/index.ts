@@ -2,7 +2,7 @@
 // 上游细节全部吸收在本目录内；协议事实来自公开逆向参考实现，
 // 未经真实账号验证（计划文档 U3/U4 风险），能力声明保守 + 注记。
 import { randomUUID } from "node:crypto";
-import { ERROR_CODES, ProviderError } from "../../core/errors.ts";
+import { ERROR_CODES, ProviderError, toProviderError } from "../../core/errors.ts";
 import { assertCapability } from "../../core/capabilities.ts";
 import type { ProviderCapabilities } from "../../core/capabilities.ts";
 import type {
@@ -133,6 +133,9 @@ export class GatewayProvider {
 
     const body = buildChatRequestBody(request, model);
     const openTools = new Set<number>();
+    let truncated = false;
+    let inputTokens = 0,
+      outputTokens = 0;
 
     try {
       for await (const line of this.client.streamEvents(this.endpoints.chatSse, body, {
@@ -149,6 +152,7 @@ export class GatewayProvider {
           return;
         }
         const delta = extractEnvelopeDelta(parsed.body);
+        if (delta.truncated) truncated = true;
         if (delta.thinking) yield { type: "thinking.delta", text: delta.thinking };
         if (delta.text) yield { type: "text.delta", text: delta.text };
         for (const call of delta.toolCalls) {
@@ -168,13 +172,18 @@ export class GatewayProvider {
         }
         const usage = extractEnvelopeUsage(parsed.body);
         if (usage) {
-          yield { type: "usage", inputTokens: usage.inputTokens, outputTokens: usage.outputTokens };
+          inputTokens = usage.inputTokens ?? inputTokens;
+          outputTokens = usage.outputTokens ?? outputTokens;
+          yield { type: "usage", inputTokens, outputTokens };
         }
       }
       for (const index of [...openTools].sort((a, b) => a - b)) {
         yield { type: "tool.end", index };
       }
-      yield { type: "message.end", stopReason: openTools.size ? "tool_use" : "stop" };
+      yield {
+        type: "message.end",
+        stopReason: truncated ? "length" : openTools.size ? "tool_use" : "stop",
+      };
     } catch (error) {
       yield { type: "error", error: toProviderError(error, context.signal) };
     }
@@ -207,12 +216,11 @@ export function buildChatRequestBody(
   body.chat_context.extra.originalContent.text = prompt;
   body.business.name = prompt.slice(0, 30);
 
-  const images = collectImages(request.messages);
-  if (images.length) {
+  body.messages = mapMessages(request);
+  if (body.messages.some((m) => m.contents?.some((p) => p.type === "image_url"))) {
     body.model_config.is_vl = true;
     body.chat_context.extra.modelConfig.is_vl = true;
   }
-  body.messages = mapMessages(request);
   if (request.tools?.length) {
     body.tools = request.tools.map((tool) => ({
       type: "function",
@@ -276,7 +284,10 @@ function collectImages(messages: CanonicalMessage[]): string[] {
 
 function mapMessages(request: CanonicalRequest): GatewayWireMessage[] {
   const rebuilt: GatewayWireMessage[] = [];
-  for (const message of request.messages ?? []) {
+  const messages: CanonicalMessage[] = request.system
+    ? [{ role: "system", content: request.system }, ...request.messages]
+    : request.messages;
+  for (const message of messages) {
     const text = messageText(message);
     if (message.role === "user") {
       const parts: GatewayContentPart[] = collectImages([message]).map(
@@ -320,32 +331,4 @@ function mapMessages(request: CanonicalRequest): GatewayWireMessage[] {
     rebuilt.push(entry);
   }
   return rebuilt;
-}
-
-function toProviderError(error: unknown, signal: AbortSignal | undefined): ProviderError {
-  if (error instanceof ProviderError) return error;
-  if (signal?.aborted || errorField(error, "name") === "AbortError") {
-    return new ProviderError(
-      ERROR_CODES.PROVIDER_ABORTED,
-      "request aborted before gateway finished",
-    );
-  }
-  return new ProviderError(ERROR_CODES.PROVIDER_UNAVAILABLE, errorText(error), {
-    cause: error,
-  });
-}
-
-// 等价于原 `error?.message || String(error)`（v0.1 动态取值；message 字段实践为 string）。
-function errorText(error: unknown): string {
-  return (errorField(error, "message") || String(error)) as string;
-}
-
-// 宽松 JSON 记录：动态取值的统一读取形状（值保持 unknown，消费处自行窄化）。
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-// unknown error 的诊断字段读取：非对象时与原可选链一样得到 undefined。
-function errorField(error: unknown, field: string): unknown {
-  return isRecord(error) ? error[field] : undefined;
 }

@@ -3,7 +3,7 @@
 // Windows npm shim（.cmd）无 shell 无法启动 → fail fast 并给出配置指引。
 import { spawn } from "node:child_process";
 import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_process";
-import { ERROR_CODES, ProviderError } from "../../core/errors.ts";
+import { ERROR_CODES, ProviderError, errorText } from "../../core/errors.ts";
 import type { ProviderEvent } from "../../core/events.ts";
 
 const STDERR_LIMIT = 64 * 1024;
@@ -34,6 +34,10 @@ export function runCliProcess({
 }: RunCliProcessOptions): Promise<CliProcessResult> {
   return new Promise((resolve, reject) => {
     // spawn 以显式 pipe 元组调用，stdout/stdin/stderr 均非空流。
+    if (signal?.aborted) {
+      reject(new ProviderError(ERROR_CODES.PROVIDER_ABORTED, "cli request aborted"));
+      return;
+    }
     let child: ChildProcessWithoutNullStreams;
     const cmd = nodePath ? [bin, ...args] : args;
     try {
@@ -53,7 +57,7 @@ export function runCliProcess({
 
     let stdout = "";
     let stderr = "";
-    let settled = false;
+
     let timedOut = false;
 
     const timer = setTimeout(() => {
@@ -73,13 +77,12 @@ export function runCliProcess({
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
       // 上限防内存膨胀；只作诊断，不进模型正文。
-      if (stderr.length < STDERR_LIMIT) stderr += chunk;
+      if (stderr.length >= STDERR_LIMIT) return;
+      stderr += chunk;
       if (stderr.length >= STDERR_LIMIT) stderr = `${stderr.slice(0, STDERR_LIMIT)}\n[truncated]`;
     });
 
     child.on("close", (code) => {
-      if (settled) return;
-      settled = true;
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
       if (signal?.aborted) {
@@ -113,11 +116,7 @@ export function parseJsonlOutput(
   stdout: string,
   parseLine: (line: string) => ProviderEvent[],
 ): ProviderEvent[] {
-  const events: ProviderEvent[] = [];
-  for (const line of stdout.split(/\r?\n/)) {
-    events.push(...parseLine(line));
-  }
-  return events;
+  return stdout.split(/\r?\n/).flatMap((line) => parseLine(line));
 }
 
 function killTree(child: ChildProcess): void {
@@ -136,7 +135,7 @@ function stderrSnippet(stderr: string): string {
 
 function spawnError(error: unknown, bin: string): ProviderError {
   // Node ≥18.20 对 .cmd/.bat 无 shell spawn 抛 EINVAL（CVE-2024-27980 防御）。
-  if (errorField(error, "code") === "EINVAL" && process.platform === "win32") {
+  if ((error as NodeJS.ErrnoException | null)?.code === "EINVAL" && process.platform === "win32") {
     return new ProviderError(
       ERROR_CODES.PROVIDER_UNAVAILABLE,
       `cannot spawn "${bin}" directly on Windows (npm .cmd shim requires a shell, which this proxy forbids); ` +
@@ -144,7 +143,7 @@ function spawnError(error: unknown, bin: string): ProviderError {
       { cause: error },
     );
   }
-  if (errorField(error, "code") === "ENOENT") {
+  if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
     return new ProviderError(
       ERROR_CODES.PROVIDER_UNAVAILABLE,
       `cli binary not found: "${bin}" (set QODER_CLI_BIN)`,
@@ -154,19 +153,4 @@ function spawnError(error: unknown, bin: string): ProviderError {
   return new ProviderError(ERROR_CODES.PROVIDER_UNAVAILABLE, errorText(error), {
     cause: error,
   });
-}
-
-// 等价于原 `error?.message || String(error)`（v0.1 动态取值；message 字段实践为 string）。
-function errorText(error: unknown): string {
-  return (errorField(error, "message") || String(error)) as string;
-}
-
-// 宽松 JSON 记录：动态取值的统一读取形状（值保持 unknown，消费处自行窄化）。
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-// unknown error 的诊断字段读取：非对象时与原可选链一样得到 undefined。
-function errorField(error: unknown, field: string): unknown {
-  return isRecord(error) ? error[field] : undefined;
 }

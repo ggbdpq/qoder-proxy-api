@@ -136,7 +136,6 @@ export class CloudAgentsClient {
       { signal },
     );
     if (!Array.isArray(data)) throw new Error("Invalid Qoder history");
-    if (!data.length) return "";
     if (typeof data[0]?.id !== "string" || !data[0].id.trim())
       throw new Error("Missing latest Qoder event id");
     return data[0].id;
@@ -167,7 +166,9 @@ export class CloudAgentsClient {
     const previous = fresh ? "" : await this.latestEventId(sessionId, signal);
     const sent = await this.sendUserMessage(sessionId, prompt, signal);
     const cursor =
-      Array.isArray(sent.data) && typeof sent.data[0]?.id === "string" ? sent.data[0].id : previous;
+      Array.isArray(sent.data) && typeof sent.data[0]?.id === "string" && sent.data[0].id.trim()
+        ? sent.data[0].id
+        : previous;
     const state = {};
     let started = !!cursor;
     for await (const event of this.streamEvents(sessionId, signal, cursor)) {

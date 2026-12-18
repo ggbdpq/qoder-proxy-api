@@ -39,3 +39,12 @@ test("gateway codec: json payload golden", () => {
 test("gateway codec: auth date signature golden", () => {
   assert.equal(signAuthDate("Tue, 29 Sep 2026 12:00:00 GMT"), "cbbb4b907f733402e8e236806685d3e5");
 });
+
+test("编码对全部字节值和三种填充长度可逆", () => {
+  const bytes = Buffer.from(Array.from({ length: 513 }, (_, i) => i % 256));
+  for (let i = 0; i <= bytes.length; i++) {
+    const data = bytes.subarray(0, i);
+    assert.deepEqual(decode(encode(data)), data);
+  }
+  assert.throws(() => decode("你"));
+});

@@ -78,7 +78,9 @@ export function createFakeCloud({
         return json(res, 200, { ok: true });
       }
       if (action === "/events" && req.method === "GET") {
-        return json(res, 200, { data: [] });
+        return json(res, 200, {
+          data: state.messages.some((m) => m.sessionId === sessionId) ? [{ id: "evt_last" }] : [],
+        });
       }
       if (action === "/events/stream" && req.method === "GET") {
         state.streamRequests += 1;

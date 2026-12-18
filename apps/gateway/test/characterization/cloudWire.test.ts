@@ -539,3 +539,23 @@ test("拒绝非对象和错误类型，Messages 接受 x-api-key", async () => {
     await stack.close();
   }
 });
+
+test("无效 messages 与缺少实际输入的请求都返回 400", async () => {
+  const stack = await startStack();
+  try {
+    for (const path of ["/v1/chat/completions", "/v1/messages", "/v1/responses"]) {
+      for (const messages of [{}, 42, [], null, "hi"]) {
+        const res = await post(stack.origin, path, {
+          model: "cc",
+          messages,
+          system: "s",
+          instructions: "s",
+        });
+        assert.equal(res.status, 400, path + JSON.stringify(messages));
+      }
+    }
+    assert.equal(stack.fake.state.sessions.length, 0);
+  } finally {
+    await stack.close();
+  }
+});

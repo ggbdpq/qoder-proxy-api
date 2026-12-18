@@ -172,3 +172,62 @@ test("cloudAgents stream: 200 with an empty body ends cleanly", async () => {
     server.close();
   }
 });
+
+test("空流与无 body 的响应要区分，错误分支不可读取凭证", async () => {
+  for (const status of [200, 204, 401, 403, 500]) {
+    const reply = () =>
+      new Response(status === 204 ? null : status === 200 ? "" : "private-canary", { status });
+    const gateway = new GatewayProvider({ pat: "fake", fetchImpl: async () => reply() });
+    gateway.auth.ensureSession = async () =>
+      ({}) as Awaited<ReturnType<GatewayAuth["ensureSession"]>>;
+    gateway.auth.requestHeaders = () => ({});
+    const cloud = new CloudAgentsClient({
+      baseUrl: "http://fake",
+      accessToken: "test",
+      fetchImpl: async () => reply(),
+    });
+    for (const source of [
+      gateway.client.openStreamLines("http://fake", {}),
+      cloud.streamEvents("s", undefined),
+    ]) {
+      if (status === 200) assert.equal((await source.next()).done, true);
+      else
+        await assert.rejects(
+          source.next(),
+          (err) =>
+            err instanceof Error &&
+            !err.message.includes("private-canary") &&
+            (status !== 204 ||
+              (err instanceof ProviderError && err.code === "PROVIDER_PROTOCOL_ERROR")),
+        );
+    }
+  }
+});
+
+test("并发认证回退失败只执行一次续期和一次冷交换，失败后可恢复", async () => {
+  for (const count of [1, 3, 12]) {
+    let calls = 0;
+    const auth = new GatewayAuth({
+      pat: "fake",
+      fetchImpl: async () => {
+        calls++;
+        if (calls === 2 || calls === 3) throw Error("offline");
+        return Response.json({
+          refreshToken: "test",
+          securityOauthToken: "test",
+          expireTime: Date.now() + 3600000,
+        });
+      },
+    });
+    const session = await auth.ensureSession();
+    session.expireTimeMs = 0;
+    await Promise.all(
+      Array.from({ length: count }, () =>
+        assert.rejects(auth.ensureSession(), { code: "PROVIDER_AUTH_ERROR" }),
+      ),
+    );
+    assert.equal(calls, 3);
+    await auth.ensureSession();
+    assert.equal(calls, 4);
+  }
+});

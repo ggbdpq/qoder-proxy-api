@@ -1,3 +1,4 @@
+import { parsePositiveInt } from "../../config.ts";
 // CLI Provider 配置解析。
 export interface CliConfig {
   bin: string;
@@ -14,12 +15,7 @@ export function loadCliConfig(env: NodeJS.ProcessEnv = process.env): CliConfig {
     nodePath: env.QODER_CLI_NODE || "",
     model: env.QODER_CLI_MODEL || "",
     workspace: env.QODER_CLI_WORKSPACE || "",
-    timeoutMs: parsePositive(env.QODER_CLI_TIMEOUT_MS, 600000),
+    timeoutMs: parsePositiveInt(env.QODER_CLI_TIMEOUT_MS, 600000, 2147483647),
     // 额度与账号完全走 qodercli 自身登录态，代理不复制凭证。
   };
-}
-
-function parsePositive(value: string | undefined, defaultValue: number): number {
-  const parsed = Number.parseInt(String(value ?? ""), 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultValue;
 }

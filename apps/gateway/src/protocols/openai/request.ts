@@ -67,9 +67,9 @@ export function responsesToCanonical(body: IncomingBody, model: string): Canonic
         if (item.trim()) messages.push({ role: "user", content: item });
         continue;
       }
-      if (!rec?.role && !rec?.content) continue;
+      if (!rec?.role && !rec?.content && !rec?.text) continue;
       const role = String(rec.role || "user").toLowerCase();
-      const text = flattenOpenAiItemContent(rec.content || rec.text || rec);
+      const text = flattenContent(rec.content || rec.text || rec);
       if (!text) continue;
       if (role === "system" || role === "developer" || role === "instructions") {
         system.push(text);
@@ -136,14 +136,9 @@ function flattenContent(content: unknown): string {
   return "";
 }
 
-function flattenOpenAiItemContent(content: unknown): string {
-  return flattenContent(content);
-}
-
 export function assertHasText(request: CanonicalRequest, message: string): void {
-  const hasSystem = Boolean(request.system && String(request.system).trim());
   const hasMessage = (request.messages ?? []).some((m) => String(m.content).trim());
-  if (!hasSystem && !hasMessage) {
+  if (!hasMessage) {
     throw new HttpError(400, message);
   }
 }

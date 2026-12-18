@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { AdminError, RouteEvent, RouteGroup } from "../src/index.ts";
+import { AdminError, keyOf, RouteEvent, RouteGroup } from "../src/index.ts";
 
 // fixture 来自骨架 e2e 的 /admin/events 原始输出：Codex → group/daily → Kimi 429 → 改道 DeepSeek。
 const fixture: unknown[] = JSON.parse(
@@ -65,4 +65,22 @@ test("contracts: RouteGroup 按 02 §4 校验 id、maxAttempts 与成员去重",
     RouteGroup.safeParse({ ...group, members: [group.members[0], group.members[0]] }).success,
     false,
   );
+});
+
+test("路由成员按两个独立字段去重，分隔符不能引发碰撞", () => {
+  assert.equal(keyOf({ providerId: "gateway", model: "a/b" }), "gateway/a/b");
+  assert.notEqual(keyOf({ providerId: "/", model: "" }), keyOf({ providerId: "%2F", model: "" }));
+  const pieces = ["a", "/", "模型", "a/b", "%2F"];
+  for (const a of pieces)
+    for (const b of pieces) {
+      const members = [
+        { providerId: a + "/m", model: b },
+        { providerId: a, model: "m/" + b },
+      ];
+      const group = { id: "x", name: "x", strategy: "ordered", enabled: true, members };
+      assert.ok(RouteGroup.safeParse(group).success);
+      assert.ok(!RouteGroup.safeParse({ ...group, members: [...members, members[0]] }).success);
+    }
+  for (const e of fixture)
+    assert.equal(RouteEvent.safeParse({ ...RouteEvent.parse(e), unexpected: 1 }).success, false);
 });

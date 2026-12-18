@@ -13,7 +13,7 @@ import {
   responseStatus,
 } from "./stream.ts";
 import type { AggregateResult } from "../../core/aggregate.ts";
-import type { UsageEvent } from "../../core/events.ts";
+import { serialBlocks, type UsageEvent } from "../../core/events.ts";
 
 const functionCallItem = (call: { id: string; name: string }) => ({
   id: `fc_${call.id}`,
@@ -164,7 +164,7 @@ export async function handleResponses({
       return current;
     };
 
-    for await (const event of run.stream(request)) {
+    for await (const event of serialBlocks(run.stream(request))) {
       switch (event.type) {
         case "text.delta":
           switchTo("message", (i) => messageItem(res, id, i)).delta(event.text);

@@ -387,3 +387,23 @@ test("缓存容量为零或已满时，按最近访问顺序淘汰", () => {
     }
   }
 });
+
+test("Cloud 消息交错时仅补各自未输出的后缀", () => {
+  for (let count = 2; count < 25; count++) {
+    const state = {};
+    for (let i = 0; i < count; i++) {
+      assert.equal(
+        extractTextDelta(
+          { json: { type: "event_delta", event_id: String(i), delta: { text: String(i) } } },
+          state,
+        ),
+        String(i),
+      );
+    }
+    for (let i = count - 1; i >= 0; i--) {
+      const full = { json: { type: "agent.message", id: String(i), text: i + "!" } };
+      assert.equal(extractTextDelta(full, state), "!");
+      assert.equal(extractTextDelta(full, state), "");
+    }
+  }
+});

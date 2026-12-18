@@ -18,7 +18,7 @@ import {
   streamError,
 } from "./stream.ts";
 import type { AggregateResult } from "../../core/aggregate.ts";
-import type { UsageEvent } from "../../core/events.ts";
+import { serialBlocks, type UsageEvent } from "../../core/events.ts";
 
 export function buildAnthropicMessage(id: string, model: string, result: AggregateResult) {
   const content: unknown[] = [];
@@ -55,10 +55,8 @@ export async function handleAnthropicMessages({
   run,
 }: ProtocolHandlerArgs): Promise<void> {
   const request = anthropicToCanonical(body, model);
-  const hasText =
-    Boolean(request.system && String(request.system).trim()) ||
-    request.messages.some((m) => String(m.content).trim());
-  if (!hasText) throw new HttpError(400, "messages must contain text");
+  if (!request.messages.some((m) => String(m.content).trim()))
+    throw new HttpError(400, "messages must contain text");
 
   const id = wireId("msg");
   if (body.stream) {
@@ -81,7 +79,7 @@ export async function handleAnthropicMessages({
       writeAnthropicSse(res, "content_block_start", contentBlockStart(++index, block));
     };
 
-    for await (const event of run.stream(request)) {
+    for await (const event of serialBlocks(run.stream(request))) {
       switch (event.type) {
         case "text.delta":
           openBlock("text", TEXT_BLOCK);

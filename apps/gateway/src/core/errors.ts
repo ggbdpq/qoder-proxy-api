@@ -43,3 +43,23 @@ export class ProviderError extends Error {
 export function isProviderError(error: unknown): error is ProviderError {
   return error instanceof ProviderError;
 }
+
+export function errorText(error: unknown): string {
+  return String((error as { message?: unknown } | null)?.message || error);
+}
+
+export function toProviderError(error: unknown, signal?: AbortSignal | null): ProviderError {
+  if (error instanceof ProviderError) return error;
+  const name = (error as { name?: unknown } | null)?.name;
+  if (signal?.aborted || name === "AbortError")
+    return new ProviderError(
+      ERROR_CODES.PROVIDER_ABORTED,
+      "request aborted before upstream finished",
+      { cause: error },
+    );
+  if (name === "TimeoutError")
+    return new ProviderError(ERROR_CODES.PROVIDER_TIMEOUT, "Qoder request timeout", {
+      cause: error,
+    });
+  return new ProviderError(ERROR_CODES.PROVIDER_UNAVAILABLE, errorText(error), { cause: error });
+}

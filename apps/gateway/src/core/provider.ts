@@ -2,7 +2,7 @@
 // 保持极小：id / capabilities / listModels / stream / dispose。
 // 非流式由 core/aggregate.ts 统一聚合 stream() 实现，Provider 不再写第二套执行路径。
 
-import { CAPABILITY_KEYS, defaultCapabilities } from "./capabilities.ts";
+import { CAPABILITY_KEYS } from "./capabilities.ts";
 import type { ProviderCapabilities } from "./capabilities.ts";
 import type { CanonicalRequest, ProviderContext } from "./request.ts";
 import type { ProviderEvent } from "./events.ts";
@@ -41,9 +41,12 @@ export function assertProvider(provider: QoderProvider): QoderProvider {
       throw new TypeError(`provider "${provider.id ?? "?"}" is missing ${method}()`);
     }
   }
+  if (!provider.id?.trim()) throw new TypeError("provider id is empty");
   const caps = provider.capabilities();
+  // 注册是同步的，异步能力由合同测试验证。
+  if (caps instanceof Promise) return provider;
   for (const key of CAPABILITY_KEYS) {
-    if (!(key in { ...defaultCapabilities(), ...caps })) {
+    if (!caps || !Object.hasOwn(caps, key)) {
       throw new TypeError(`provider "${provider.id ?? "?"}" capabilities missing "${key}"`);
     }
   }

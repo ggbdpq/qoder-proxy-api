@@ -8,9 +8,24 @@ const CUSTOM_ALPHABET = "_doRTgHZBKcGVjlvpC,@aFSx#DPuNJme&i*MzLOEn)sUrthbf%Y^w.(
 const STD_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const CUSTOM_PAD = "$";
 
-const S2C = new Map([...STD_ALPHABET].map((ch, i) => [ch, CUSTOM_ALPHABET[i]]));
-S2C.set("=", CUSTOM_PAD);
-const C2S = new Map([...S2C.entries()].map(([std, custom]) => [custom, std]));
+// 两个字母表都只含 ASCII，按字节查表，避免逐字符创建数组和字符串。
+function table(from: string, to: string) {
+  const codes = new Uint8Array(128);
+  for (let i = 0; i < from.length; i++) codes[from.charCodeAt(i)] = to.charCodeAt(i);
+  return codes;
+}
+const S2C = table(STD_ALPHABET + "=", CUSTOM_ALPHABET + CUSTOM_PAD);
+const C2S = table(CUSTOM_ALPHABET + CUSTOM_PAD, STD_ALPHABET + "=");
+
+function translate(text: string, codes: Uint8Array) {
+  const bytes = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) {
+    const code = codes[text.charCodeAt(i)];
+    if (!code) throw new Error("char out of custom alphabet: " + JSON.stringify(text[i]));
+    bytes[i] = code;
+  }
+  return Buffer.from(bytes.buffer).toString("ascii");
+}
 
 // b64 字符重排：a = n/3，结果 = 尾段 + 中段 + 头段。encode/decode 同一置换（自逆）。
 function rearrange(str: string): string {
@@ -20,25 +35,12 @@ function rearrange(str: string): string {
 }
 
 export function encode(plaintext: Buffer | string): string {
-  const std = Buffer.from(plaintext).toString("base64");
-  return [...rearrange(std)]
-    .map((ch) => {
-      const mapped = S2C.get(ch);
-      if (!mapped) throw new Error(`char out of alphabet: ${JSON.stringify(ch)}`);
-      return mapped;
-    })
-    .join("");
+  const bytes = typeof plaintext === "string" ? Buffer.from(plaintext) : plaintext;
+  return translate(rearrange(bytes.toString("base64")), S2C);
 }
 
 export function decode(encoded: string): Buffer {
-  const mappedStr = [...encoded]
-    .map((ch) => {
-      const mapped = C2S.get(ch);
-      if (!mapped) throw new Error(`char out of custom alphabet: ${JSON.stringify(ch)}`);
-      return mapped;
-    })
-    .join("");
-  return Buffer.from(rearrange(mappedStr), "base64");
+  return Buffer.from(rearrange(translate(encoded, C2S)), "base64");
 }
 
 export const APPCODE = "cosy";

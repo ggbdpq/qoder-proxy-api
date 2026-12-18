@@ -16,11 +16,10 @@ interface QoderSseEvent {
   json?: unknown;
 }
 
-// extractTextDelta 的跨事件去重状态（v0.1 原形状）。
+// null 表示该 ID 已经收到终态，不再保留消息正文。
 interface TextDeltaState {
   emitted?: string;
-  id?: string;
-  completed?: Set<string>;
+  messages?: Map<string, string | null>;
   fullTextsSeen?: Set<string>;
 }
 
@@ -55,13 +54,12 @@ export function extractTextDelta(sseEvent: QoderSseEvent, state: TextDeltaState 
 
   if (/^(user\.|session\.|agent\.(thinking|tool_use))/.test(eventName)) return "";
   const id = String(getPath(data, ["event_id"]) || getPath(data, ["id"]) || sseEvent.id || "");
-  if (id && state.completed?.has(id)) return "";
-  if (id && id !== state.id) {
-    state.id = id;
-    state.emitted = "";
-  }
+  const prev = id ? state.messages?.get(id) : state.emitted;
+  if (prev === null) return "";
   function emit(text: string) {
-    state.emitted = (state.emitted || "") + text;
+    const output = (prev ?? "") + text;
+    if (id) (state.messages ??= new Map()).set(id, output);
+    else state.emitted = output;
     return text;
   }
   if (typeof data === "string") {
@@ -96,14 +94,13 @@ export function extractTextDelta(sseEvent: QoderSseEvent, state: TextDeltaState 
   ) {
     const full = extractFullText(payload);
     if (!full) return "";
-    if (id) (state.completed ||= new Set()).add(id);
+    if (id) (state.messages ??= new Map()).set(id, null);
     else {
       if (state.fullTextsSeen?.has(full)) return "";
       (state.fullTextsSeen ||= new Set()).add(full);
+      state.emitted = full;
     }
-    const prev = state.emitted || "";
-    state.emitted = full;
-    return full.startsWith(prev) ? full.slice(prev.length) : full;
+    return prev && full.startsWith(prev) ? full.slice(prev.length) : full;
   }
 
   return "";

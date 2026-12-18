@@ -107,3 +107,16 @@ test("router: route pointing at unregistered provider fails explicitly", async (
       /gateway/.test(error.message),
   );
 });
+
+test("同步 Provider 的每个必填能力键均需显式声明", async () => {
+  const provider = fakeProvider("test");
+  const caps = await provider.capabilities();
+  for (const key of Object.keys(caps)) {
+    const partial = { ...caps };
+    Reflect.deleteProperty(partial, key);
+    assert.throws(
+      () => createProviderRegistry().register({ ...provider, capabilities: () => partial }),
+      /missing/,
+    );
+  }
+});

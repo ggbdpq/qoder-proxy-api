@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // 架构检查：目录依赖方向硬约束，违规时退出码非 0（pnpm check 的一部分）。
 import { readFileSync, readdirSync, statSync } from "node:fs";
+import ts from "typescript";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -38,28 +39,28 @@ for (const name of Object.keys(dependencies))
 for (const file of walk(root)) {
   const from = zoneOf(file);
   const text = readFileSync(file, "utf8");
-  for (const m of text.matchAll(/(?:from|import)\s*\(?\s*["']([^"']+)["']/g)) {
-    if (m[1].startsWith("node:")) continue;
-    if (!m[1].startsWith(".")) {
-      violations.push(`[gateway→${m[1]}] ${path.relative(root, file)}`);
+  for (const { fileName: specifier } of ts.preProcessFile(text, true, true).importedFiles) {
+    if (specifier.startsWith("node:")) continue;
+    if (!specifier.startsWith("./") && !specifier.startsWith("../")) {
+      violations.push(`[gateway→${specifier}] ${path.relative(root, file)}`);
       continue;
     }
-    const target = path.resolve(path.dirname(file), m[1]);
+    const target = path.resolve(path.dirname(file), specifier);
     const to = zoneOf(target);
     if (from === "protocols" && to === "providers")
-      violations.push(`[protocols→providers] ${path.relative(root, file)} -> ${m[1]}`);
+      violations.push(`[protocols→providers] ${path.relative(root, file)} -> ${specifier}`);
     if (from === "providers" && to === "protocols")
-      violations.push(`[providers→protocols] ${path.relative(root, file)} -> ${m[1]}`);
+      violations.push(`[providers→protocols] ${path.relative(root, file)} -> ${specifier}`);
     if (from === "core" && ["providers", "protocols", "routing", "server"].includes(to))
-      violations.push(`[core→${to}] ${path.relative(root, file)} -> ${m[1]}`);
+      violations.push(`[core→${to}] ${path.relative(root, file)} -> ${specifier}`);
     if (from === "routing" && ["providers", "protocols"].includes(to))
-      violations.push(`[routing→${to}] ${path.relative(root, file)} -> ${m[1]}`);
+      violations.push(`[routing→${to}] ${path.relative(root, file)} -> ${specifier}`);
     if (
       from === "admin" &&
       to === "providers" &&
       !/^providers\/[^/]+\/index\.ts$/.test(path.relative(root, target).split(path.sep).join("/"))
     )
-      violations.push(`[admin→providers internals] ${path.relative(root, file)} -> ${m[1]}`);
+      violations.push(`[admin→providers internals] ${path.relative(root, file)} -> ${specifier}`);
   }
 }
 

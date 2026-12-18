@@ -1,5 +1,5 @@
 // Gateway HTTP/SSE 客户端：带 Bearer 签名的 POST + 流式响应。
-import { ProviderError, ERROR_CODES } from "../../core/errors.ts";
+import { ProviderError, ERROR_CODES, toProviderError } from "../../core/errors.ts";
 import { encode } from "./codec.ts";
 import type { GatewayAuth, GatewayEndpoints } from "./auth.ts";
 
@@ -39,7 +39,11 @@ export class GatewayClient {
     if (!response.ok) {
       throw await httpError(response, "gateway request failed");
     }
-    return response.json();
+    try {
+      return await response.json();
+    } catch (error) {
+      throw toProviderError(error, signal);
+    }
   }
 
   // 打开聊天 SSE 流，产出原始 SSE 文本行（每行已去掉 \r\n，空行被跳过）。
@@ -49,7 +53,7 @@ export class GatewayClient {
     { signal }: { signal?: AbortSignal } = {},
   ): AsyncGenerator<string> {
     const session = await this.auth.ensureSession();
-    const body = encode(Buffer.from(JSON.stringify(jsonBody, undefined, 0), "utf8")).toString();
+    const body = encode(JSON.stringify(jsonBody));
     const headers = this.auth.requestHeaders(session, {
       body,
       fullUrl: url,
@@ -77,15 +81,30 @@ export class GatewayClient {
         "gateway chat stream returned an empty body",
       );
     }
-    for await (const chunk of response.body) {
-      const text = remainder + decoder.decode(chunk, { stream: true });
-      const lines = text.split(/\r?\n/);
-      remainder = lines.pop() ?? "";
-      for (const line of lines) {
-        if (line.trim()) yield line;
+    try {
+      // UTF-8 多字节序列不含 CR/LF。只在遇到换行时解码，避免反复扫描整段前缀。
+      const pending: Uint8Array[] = [];
+      for await (const chunk of response.body) {
+        if (!chunk.length) continue;
+        if (!chunk.includes(10) && !chunk.includes(13)) {
+          pending.push(chunk);
+          continue;
+        }
+        let bytes = chunk;
+        if (pending.length) {
+          pending.push(chunk);
+          bytes = Buffer.concat(pending);
+        }
+        pending.length = 0;
+        const lines = (remainder + decoder.decode(bytes, { stream: true })).split(/\r\n?|\n/);
+        remainder = lines.pop() ?? "";
+        for (const line of lines) if (line.trim()) yield line;
       }
+      const tail = remainder + decoder.decode(pending.length ? Buffer.concat(pending) : undefined);
+      if (tail.trim()) yield tail;
+    } catch (error) {
+      throw toProviderError(error, signal);
     }
-    if (remainder.trim()) yield remainder;
   }
 
   // SSE 行 → 解析后的 data JSON（保持 raw text 以便 normalize 消费）。
@@ -107,64 +126,24 @@ async function timedFetch(
   init: RequestInit,
   timeoutMs: number,
 ): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error("gateway timeout")), timeoutMs);
-  const signal = init.signal
-    ? AbortSignal.any([init.signal, controller.signal])
-    : controller.signal;
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
   try {
     return await fetchImpl(url, { ...init, signal });
   } catch (error) {
-    if (init.signal?.aborted) {
-      throw new ProviderError(
-        ERROR_CODES.PROVIDER_ABORTED,
-        "request aborted before gateway finished",
-        {
-          cause: error,
-        },
-      );
-    }
-    if (controller.signal.aborted) {
-      throw new ProviderError(
-        ERROR_CODES.PROVIDER_TIMEOUT,
-        `gateway timeout after ${timeoutMs}ms`,
-        {
-          cause: error,
-        },
-      );
-    }
-    throw new ProviderError(ERROR_CODES.PROVIDER_UNAVAILABLE, errorText(error), {
-      cause: error,
-    });
-  } finally {
-    clearTimeout(timer);
+    throw toProviderError(error, init.signal);
   }
 }
 
 async function httpError(response: Response, label: string): Promise<ProviderError> {
-  const detail = (await response.text().catch(() => "")).slice(0, 300);
+  await response.body?.cancel().catch(() => {});
   const code =
     response.status === 401 || response.status === 403
       ? ERROR_CODES.PROVIDER_AUTH_ERROR
       : response.status === 429
         ? ERROR_CODES.PROVIDER_RATE_LIMITED
         : ERROR_CODES.PROVIDER_UNAVAILABLE;
-  return new ProviderError(code, `${label}: HTTP ${response.status} ${detail}`, {
+  return new ProviderError(code, `${label}: HTTP ${response.status}`, {
     status: response.status,
   });
-}
-
-// 宽松 JSON 记录：动态取值的统一读取形状（值保持 unknown，消费处自行窄化）。
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-// unknown error 的诊断字段读取：非对象时与原可选链一样得到 undefined。
-function errorField(error: unknown, field: string): unknown {
-  return isRecord(error) ? error[field] : undefined;
-}
-
-// 等价于原 `error?.message || String(error)`（v0.1 动态取值；message 字段实践为 string）。
-function errorText(error: unknown): string {
-  return (errorField(error, "message") || String(error)) as string;
 }

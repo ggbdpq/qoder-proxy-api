@@ -75,6 +75,8 @@ export async function readJsonBody(
       throw new HttpError(400, "stream must be boolean");
     if (body.model != null && typeof body.model !== "string")
       throw new HttpError(400, "model must be a string");
+    if (body.messages != null && !Array.isArray(body.messages))
+      throw new HttpError(400, "messages must be an array");
     return body;
   } catch (error) {
     if (error instanceof HttpError) throw error;

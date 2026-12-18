@@ -4,7 +4,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
-import { GatewayProvider } from "../../src/providers/gateway/index.ts";
+import { parseEnvelope } from "../../src/providers/gateway/normalize.ts";
+import { chatToCanonical, responsesToCanonical } from "../../src/protocols/openai/request.ts";
+import { anthropicToCanonical } from "../../src/protocols/anthropic/request.ts";
+import { GatewayProvider, buildChatRequestBody } from "../../src/providers/gateway/index.ts";
 import { aggregateStream } from "../../src/core/aggregate.ts";
 import { ProviderError } from "../../src/core/errors.ts";
 import type { CanonicalRequest, CanonicalMessage } from "../../src/core/request.ts";
@@ -211,5 +214,99 @@ test("gateway: model catalog falls back when endpoint fails", async () => {
     assert.ok(models.some((model) => model.id === "Qwen3.7-Max"));
   } finally {
     close();
+  }
+});
+
+test("失败信封不因响应体为空或非 JSON 被当成成功", () => {
+  for (const statusCodeValue of [400, 401, 403, 429, 500])
+    for (const body of [null, "bad", {}, undefined]) {
+      const frame = parseEnvelope("data:" + JSON.stringify({ statusCodeValue, body }));
+      assert.ok(frame?.authError || frame?.error);
+    }
+});
+test("Gateway 任意分片、换行、UTF-8 尾部都保持一致", async () => {
+  const provider = new GatewayProvider({ pat: "fake" });
+  const client = provider.client;
+  const lines = ["data: 你好🚀", "data: b", "data: 末尾"];
+  client.auth.ensureSession = async () =>
+    ({}) as Awaited<ReturnType<typeof client.auth.ensureSession>>;
+  client.auth.requestHeaders = () => ({});
+  for (const sep of ["\n", "\r", "\r\n"]) {
+    const bytes = Buffer.from(lines.join(sep));
+    for (let i = 0; i <= bytes.length; i++) {
+      client.fetch = async () =>
+        new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(bytes.subarray(0, i));
+              c.enqueue(bytes.subarray(i));
+              c.close();
+            },
+          }),
+        );
+      assert.deepEqual(await collectLines(client.streamEvents("http://fake", {})), lines);
+    }
+  }
+});
+test("Gateway 响应头已到达但响应体停滞时仍按超时处理", async () => {
+  const provider = new GatewayProvider({ pat: "fake", requestTimeoutMs: 30 });
+  const client = provider.client;
+  client.auth.ensureSession = async () =>
+    ({}) as Awaited<ReturnType<typeof client.auth.ensureSession>>;
+  client.auth.requestHeaders = () => ({});
+  client.fetch = async (_, init) =>
+    new Response(
+      new ReadableStream({
+        start(c) {
+          const timer = setTimeout(() => c.close(), 200);
+          init?.signal?.addEventListener("abort", () => {
+            clearTimeout(timer);
+            c.error(init.signal?.reason);
+          });
+        },
+      }),
+    );
+  await assert.rejects(collectLines(client.streamEvents("http://fake", {})), {
+    code: "PROVIDER_TIMEOUT",
+  });
+});
+
+async function collectLines(stream: AsyncIterable<string>) {
+  const lines = [];
+  for await (const line of stream) lines.push(line);
+  return lines;
+}
+
+test("三协议的系统指令进入 Gateway 且只出现一次", () => {
+  const messages = [{ role: "user", content: "u" }];
+  for (const system of ["be brief", "中文\n🚀"]) {
+    for (const request of [
+      chatToCanonical({ messages: [{ role: "developer", content: system }, ...messages] }, "m"),
+      responsesToCanonical({ input: "u", instructions: system }, "m"),
+      anthropicToCanonical({ messages, system }, "m"),
+    ]) {
+      const body = buildChatRequestBody(request, { key: "m", displayName: "m", vision: false });
+      assert.deepEqual(
+        body.messages.map((m) => m.role),
+        ["system", "user"],
+      );
+      assert.equal(body.messages[0].content, system);
+    }
+  }
+});
+
+test("长度截断和分次上报的 token 计数不丢失", async () => {
+  const provider = new GatewayProvider({ pat: "fake" });
+  provider.catalog.get = async () => [{ key: "m", displayName: "m", enabled: true, vision: false }];
+  for (const reverse of [false, true]) {
+    const usage = [{ prompt_tokens: 7 }, { completion_tokens: 9 }];
+    if (reverse) usage.reverse();
+    provider.client.streamEvents = async function* () {
+      yield 'data: {"body":{"choices":[{"finish_reason":"length"}]}}';
+      for (const part of usage) yield "data:" + JSON.stringify({ body: { usage: part } });
+    };
+    const result = await aggregateStream(provider.stream({ ...textRequest, model: "m" }, ctx()));
+    assert.equal(result.stopReason, "length");
+    assert.deepEqual(result.usage, { inputTokens: 7, outputTokens: 9 });
   }
 });

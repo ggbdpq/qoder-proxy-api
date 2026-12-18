@@ -42,6 +42,7 @@ interface GatewayDelta {
 }
 
 interface GatewayChoiceDelta {
+  finish_reason?: string;
   delta?: GatewayDelta;
 }
 
@@ -68,11 +69,18 @@ export function parseEnvelope(line: string): ParsedEnvelope | null {
     return {
       authError: new ProviderError(
         ERROR_CODES.PROVIDER_AUTH_ERROR,
-        `gateway stream auth error: ${statusValue} ${extractBodyMessage(wrapper)}`,
+        `gateway stream auth error: ${statusValue}`,
       ),
     };
   }
 
+  if (statusValue && statusValue >= 400) {
+    const code =
+      statusValue === 429 ? ERROR_CODES.PROVIDER_RATE_LIMITED : ERROR_CODES.PROVIDER_PROTOCOL_ERROR;
+    return {
+      error: new ProviderError(code, "gateway stream HTTP " + statusValue, { status: statusValue }),
+    };
+  }
   let body = wrapper.body;
   if (typeof body === "string") {
     try {
@@ -86,17 +94,15 @@ export function parseEnvelope(line: string): ParsedEnvelope | null {
     return {
       authError: new ProviderError(
         ERROR_CODES.PROVIDER_AUTH_ERROR,
-        `gateway stream auth error: login expired ${body.message ?? ""}`.trim(),
+        `gateway stream auth error: login expired`,
       ),
     };
   }
-  if (body.error || (statusValue && statusValue >= 400)) {
+  if (body.error) {
     return {
       error: new ProviderError(
         ERROR_CODES.PROVIDER_PROTOCOL_ERROR,
-        typeof body.error?.message === "string"
-          ? body.error.message
-          : JSON.stringify(body).slice(0, 300),
+        typeof body.error?.message === "string" ? body.error.message : "gateway stream error",
       ),
     };
   }
@@ -109,47 +115,36 @@ export function extractEnvelopeDelta(body: GatewayEnvelopeBody | undefined): {
   text: string;
   thinking: string;
   toolCalls: GatewayToolCallDelta[];
+  truncated: boolean;
 } {
   const choices: GatewayChoiceDelta[] = Array.isArray(body?.choices) ? body.choices : [];
   let text = "";
   let thinking = "";
-  let toolCalls: GatewayToolCallDelta[] = [];
+  let truncated = false;
+  const toolCalls: GatewayToolCallDelta[] = [];
   for (const choice of choices) {
+    if (choice?.finish_reason === "length") truncated = true;
     const delta = choice?.delta;
     if (!delta || typeof delta !== "object") continue;
     if (typeof delta.content === "string" && delta.content) text += delta.content;
     if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
       thinking += delta.reasoning_content;
     }
-    if (Array.isArray(delta.tool_calls)) toolCalls.push(...delta.tool_calls);
+    if (Array.isArray(delta.tool_calls))
+      for (const tool of delta.tool_calls) if (isRecord(tool)) toolCalls.push(tool);
   }
-  return { text, thinking, toolCalls };
+  return { text, thinking, toolCalls, truncated };
 }
 
 // usage 信封（流末尾 choices 为空、usage 有值）：真实样本为
 // {prompt_tokens, completion_tokens, completion_tokens_details:{reasoning_tokens}, credits}
 export function extractEnvelopeUsage(
   body: GatewayEnvelopeBody | undefined,
-): { inputTokens: number; outputTokens: number } | null {
+): { inputTokens?: number; outputTokens?: number } | null {
   const usage = body?.usage;
   if (!isRecord(usage)) return null;
-  return {
-    inputTokens: Number(usage.prompt_tokens) || 0,
-    outputTokens: Number(usage.completion_tokens) || 0,
-  };
-}
-
-function extractBodyMessage(wrapper: EnvelopeWrapper): string {
-  let body = wrapper?.body;
-  if (typeof body === "string") {
-    try {
-      body = JSON.parse(body);
-    } catch {
-      return "";
-    }
+  function count(n: unknown) {
+    return typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
   }
-  if (body && typeof body === "object") {
-    return String(body.message ?? body.code ?? "");
-  }
-  return "";
+  return { inputTokens: count(usage.prompt_tokens), outputTokens: count(usage.completion_tokens) };
 }

@@ -2,7 +2,7 @@
 // 协议事实来源：公开协议参考实现。
 // RSA/AES 均使用 node:crypto，不引入第三方依赖。
 import { randomUUID, createCipheriv, publicEncrypt, constants } from "node:crypto";
-import { ProviderError, ERROR_CODES } from "../../core/errors.ts";
+import { ProviderError, ERROR_CODES, errorText } from "../../core/errors.ts";
 import { encode, md5Hex, signAuthDate, rfc1123Now } from "./codec.ts";
 
 // 网关用于包裹 tempKey 的固定 RSA 公钥（参考实现与官方客户端同源）。
@@ -338,35 +338,31 @@ export class GatewayAuth {
     const headers = authRequestHeaders({ ...this.machine, date, signature });
     // 认证交换与数据请求同受 requestTimeoutMs 约束；缺它时上游静默会无限挂住。
     const timeoutSignal = AbortSignal.timeout(this.requestTimeoutMs);
-    let response: Response;
     try {
-      response = await this.fetch(gatewayEndpoints(this.region).jobToken, {
+      const response = await this.fetch(gatewayEndpoints(this.region).jobToken, {
         method: "POST",
         headers,
-        body: encode(Buffer.from(JSON.stringify(outer, undefined, 0), "utf8")).toString(),
+        body: encode(JSON.stringify(outer)),
         signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
       });
-    } catch (error) {
-      if (!signal?.aborted && timeoutSignal.aborted) {
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
         throw new ProviderError(
-          ERROR_CODES.PROVIDER_TIMEOUT,
-          `gateway auth timeout after ${this.requestTimeoutMs}ms`,
-          { cause: error },
+          response.status === 401 || response.status === 403
+            ? ERROR_CODES.PROVIDER_AUTH_ERROR
+            : ERROR_CODES.PROVIDER_UNAVAILABLE,
+          `gateway jobToken exchange failed: HTTP ${response.status}`,
+          { status: response.status },
         );
       }
+      return await response.json();
+    } catch (error) {
+      if (timeoutSignal.aborted && !signal?.aborted)
+        throw new ProviderError(ERROR_CODES.PROVIDER_TIMEOUT, "gateway auth timeout", {
+          cause: error,
+        });
       throw error;
     }
-    if (!response.ok) {
-      const detail = (await response.text().catch(() => "")).slice(0, 300);
-      throw new ProviderError(
-        response.status === 401 || response.status === 403
-          ? ERROR_CODES.PROVIDER_AUTH_ERROR
-          : ERROR_CODES.PROVIDER_UNAVAILABLE,
-        `gateway jobToken exchange failed: HTTP ${response.status} ${detail}`,
-        { status: response.status },
-      );
-    }
-    return response.json();
   }
 
   // 请求用 Bearer headers 组装（client.js 消费）。
@@ -400,19 +396,4 @@ function toProviderAuthError(error: unknown): ProviderError {
   return new ProviderError(ERROR_CODES.PROVIDER_AUTH_ERROR, errorText(error), {
     cause: error,
   });
-}
-
-// 等价于原 `error?.message || String(error)`（v0.1 动态取值；message 字段实践为 string）。
-function errorText(error: unknown): string {
-  return (errorField(error, "message") || String(error)) as string;
-}
-
-// 宽松 JSON 记录：动态取值的统一读取形状（值保持 unknown，消费处自行窄化）。
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-// unknown error 的诊断字段读取：非对象时与原可选链一样得到 undefined。
-function errorField(error: unknown, field: string): unknown {
-  return isRecord(error) ? error[field] : undefined;
 }

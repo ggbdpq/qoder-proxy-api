@@ -1,6 +1,6 @@
 // CloudAgentsProvider：Qoder Cloud Agents 的出站适配器。
 // 上游 SSE 在本 Provider 内归一为 Canonical Event；协议层不感知 Cloud 私有语义。
-import { ERROR_CODES, ProviderError } from "../../core/errors.ts";
+import { ERROR_CODES, ProviderError, toProviderError } from "../../core/errors.ts";
 import { assertCapability } from "../../core/capabilities.ts";
 import type { ProviderCapabilities } from "../../core/capabilities.ts";
 import type { CanonicalRequest, ProviderContext } from "../../core/request.ts";
@@ -78,7 +78,7 @@ export class CloudAgentsProvider {
     if (key) this.turns.set(key, turn.promise);
     try {
       if (previous) await previous;
-      context.signal?.throwIfAborted();
+      if (context.signal?.aborted) throw toProviderError(context.signal.reason, context.signal);
       const cached = this.sessions.get(key);
       const sessionId =
         cached || (await this.createSessionGuarded(spec, request, sessionKey, context.signal));
@@ -134,34 +134,4 @@ export class CloudAgentsProvider {
       yield { type: "error", error: toProviderError(error, signal) };
     }
   }
-}
-
-function toProviderError(error: unknown, signal: AbortSignal | undefined): ProviderError {
-  if (error instanceof ProviderError) return error;
-  if (errorField(error, "name") === "TimeoutError")
-    return new ProviderError(ERROR_CODES.PROVIDER_TIMEOUT, "Qoder request timeout");
-  if (signal?.aborted || errorField(error, "name") === "AbortError") {
-    return new ProviderError(
-      ERROR_CODES.PROVIDER_ABORTED,
-      "request aborted before upstream finished",
-    );
-  }
-  return new ProviderError(ERROR_CODES.PROVIDER_UNAVAILABLE, errorText(error), {
-    cause: error,
-  });
-}
-
-// 等价于原 `error?.message || String(error)`（v0.1 动态取值；message 字段实践为 string）。
-function errorText(error: unknown): string {
-  return (errorField(error, "message") || String(error)) as string;
-}
-
-// 宽松 JSON 记录：动态取值的统一读取形状（值保持 unknown，消费处自行窄化）。
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-// unknown error 的诊断字段读取：非对象时与原可选链一样得到 undefined。
-function errorField(error: unknown, field: string): unknown {
-  return isRecord(error) ? error[field] : undefined;
 }

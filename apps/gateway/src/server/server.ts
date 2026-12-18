@@ -48,15 +48,14 @@ export function createServer(config: AppConfig = loadConfig(), deps: ServerDeps 
       requestTimeoutMs: config.requestTimeoutMs,
     });
   const sessions = deps.sessionStore || new SessionStore({ ttlMs: config.sessionTtlMs });
-  // Provider 类的 id 字段被声明为拓宽的 string；运行时即注册 id 本身，
-  // 在组装点按 QoderProvider 契约收窄（纯编译期，无行为变化）。
-  const cloudAgents = (deps.cloudAgentsProvider ||
+  const cloudAgents =
+    deps.cloudAgentsProvider ||
     new CloudAgentsProvider({
       client,
       sessionStore: sessions,
       modelMap: config.modelMap,
       archiveEphemeralSessions: config.archiveEphemeralSessions,
-    })) as unknown as QoderProvider;
+    });
 
   const registry = deps.providerRegistry || createProviderRegistry();
   if (!deps.providerRegistry) registry.register(cloudAgents);
@@ -153,12 +152,15 @@ const ROUTES: RouteEntry[] = [
 async function collectModels(registry: ProviderRegistry) {
   const created = Math.floor(Date.now() / 1000);
   const data: Array<{ id: string; object: string; created: number; owned_by: string }> = [];
-  for (const id of registry.ids()) {
-    // id 来自 registry.keys()，对应条目必然存在。
-    const models = await registry
-      .get(id)!
-      .listModels()
-      .catch(() => []);
+  const lists = await Promise.all(
+    registry.ids().map((id) =>
+      registry
+        .get(id)!
+        .listModels()
+        .catch(() => []),
+    ),
+  );
+  for (const models of lists) {
     for (const model of models) {
       data.push({ id: model.id, object: "model", created, owned_by: "qoder-proxy-api" });
     }

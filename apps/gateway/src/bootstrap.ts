@@ -9,9 +9,8 @@ import { loadCliConfig } from "./providers/cli/config.ts";
 import { GATEWAY_REGIONS } from "./providers/gateway/auth.ts";
 import { createProviderRegistry } from "./routing/providerRegistry.ts";
 import { parseModelRoutes } from "./routing/modelRouter.ts";
-import { loadConfig } from "./config.ts";
+import { loadConfig, parsePositiveInt } from "./config.ts";
 import type { AppConfig } from "./config.ts";
-import type { QoderProvider } from "./core/provider.ts";
 import type { ProviderRegistry } from "./routing/providerRegistry.ts";
 import type { ModelRoutes } from "./routing/modelRouter.ts";
 
@@ -74,16 +73,16 @@ export function createApp({
     registry.register(
       new GatewayProvider({
         pat: env.QODER_GATEWAY_PAT,
-        region: GATEWAY_REGIONS[regionKey] || GATEWAY_REGIONS.cn,
+        region: Object.hasOwn(GATEWAY_REGIONS, regionKey)
+          ? GATEWAY_REGIONS[regionKey]
+          : GATEWAY_REGIONS.cn,
         requestTimeoutMs: config.requestTimeoutMs,
-        modelCacheTtlMs: Number(env.QODER_GATEWAY_MODEL_CACHE_TTL_MS) || 600000,
+        modelCacheTtlMs: parsePositiveInt(env.QODER_GATEWAY_MODEL_CACHE_TTL_MS, 600000),
         defaultModel: env.QODER_GATEWAY_DEFAULT_MODEL || "",
-      }) as unknown as QoderProvider,
+      }),
     );
   } else if (providerId === "cli") {
-    registry.register(
-      new CliProvider({ cliConfig: loadCliConfig(env) }) as unknown as QoderProvider,
-    );
+    registry.register(new CliProvider({ cliConfig: loadCliConfig(env) }));
   } else if (providerId === "cloudAgents") {
     const client = new CloudAgentsClient({
       baseUrl: config.qoderApiBaseUrl,
@@ -96,7 +95,7 @@ export function createApp({
         sessionStore: new SessionStore({ ttlMs: config.sessionTtlMs }),
         modelMap: config.modelMap,
         archiveEphemeralSessions: config.archiveEphemeralSessions,
-      }) as unknown as QoderProvider,
+      }),
     );
   }
 

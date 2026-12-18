@@ -153,3 +153,23 @@ test("cli provider: missing binary maps to PROVIDER_UNAVAILABLE", async () => {
       /not found/.test(error.message),
   );
 });
+
+import { loadCliConfig } from "../../src/providers/cli/config.ts";
+test("CLI 超时只接受范围内正整数", () => {
+  for (const value of ["1s", "3.2", "0", "-5", "2147483648", "9007199254740992"])
+    assert.equal(loadCliConfig({ QODER_CLI_TIMEOUT_MS: value }).timeoutMs, 600000);
+});
+test("CLI 使用配置的工作区和默认模型，显式模型优先且不继承原型", async () => {
+  const provider = cliProvider();
+  provider.config.model = "configured";
+  provider.config.workspace = here;
+  for (const model of ["default", "auto", "constructor", "other"]) {
+    const result = await aggregateStream(
+      provider.stream({ ...request("echo-settings"), model }, ctx()),
+    );
+    assert.deepEqual(JSON.parse(result.text), [
+      model === "default" ? "configured" : model === "auto" ? null : model,
+      here,
+    ]);
+  }
+});
