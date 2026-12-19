@@ -30,10 +30,15 @@
 | `MODEL_NOT_FOUND`         | 模型名解析失败（下游 400）                                       |
 | `UNSUPPORTED_CAPABILITY`  | 能力协商拒绝                                                     |
 
-下游映射（`server/server.ts` `mapError`）：`ProviderError.status` 优先，
-其余按码段归一（MODEL_NOT_FOUND → 400，AUTH → 401/403 段，其余 5xx），
-统一 `writeOpenAIError` / Anthropic 错误形状。流已开始后的错误只能截断
-连接（`headersSent` 守卫，进程不崩）。
+首个 Canonical 事件前保留 HTTP 错误映射。下游鉴权失败返回 401，模型与能力错误返回 400，上游失败沿用 500。三个入口均使用 JSON `error`。流开始后状态仍是 200，客户端应按协议检查末帧。
+
+| 协议 | 正常结束 | 失败 |
+| --- | --- | --- |
+| Chat | 非空 `finish_reason`，可选 usage，再到 `[DONE]` | `error` 后也有 `[DONE]` |
+| Responses | `response.completed` 后到 `[DONE]`，还要检查 `response.status` | `response.failed` |
+| Messages | `message_delta` 给出停止原因，随后 `message_stop` | `error`，无 `message_stop` |
+
+迭代器抛错和 Canonical 流缺失 `message.end` 均按失败处理。Gateway 已输出正文、思考或工具增量后，缺少 `finish_reason` 且未收到 `[DONE]` 也会报错。旧 Cloud 流无 idle 仍可返回累计文本，空响应行为见验证矩阵。连接已断或写出失败时可能只看到截断，不能将其视为成功。
 
 ## abort 三层传播
 
@@ -44,8 +49,9 @@
    characterization 锁定「client disconnect aborts the upstream stream and
    server stays healthy」。
 
-超时是独立的 abort 源：`requestTimeoutMs` 同时约束 gateway 数据请求与
-| **认证交换**（v0.2.0 起）、cloud 全部请求、cli 进程生命周期，超时统一
+Cloud 同模型、同会话串行。等待者取消后退出，不发上游消息，后续请求仍等当前轮结束。不同模型独立。临时会话默认尝试归档，归档失败不重试。断开连接只证明本地发起取消，无法证明远端已停止计费。
+
+超时是独立的 abort 源。Gateway 数据请求与认证交换、Cloud 请求和 CLI 进程都有超时限制，超时统一
 `PROVIDER_TIMEOUT`（cloud 侧 v0.2.0 前误报 `PROVIDER_UNAVAILABLE`，
 已由 `test/providers/upstreamTimeout.test.ts` 对齐）。
 
@@ -56,3 +62,4 @@ Provider 的 `usage` 事件（inputTokens / outputTokens）是唯一来源：
 （Chat 收尾 chunk、Responses `response.completed`、Messages
 `message_delta`）。gateway 的上游 metrics 行不当作文本（realWire 测试锁定），
 usage 数字来自上游真实返回；本服务不做任何估算与注水。
+Messages 的输入计数如果在流末才到，会在 `message_delta.usage` 更新。客户端应合并首尾字段。没有上游计数时，JSON 中的零是兼容占位，Chat 与 Responses 的流可以不带 usage。

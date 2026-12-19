@@ -11,8 +11,8 @@
 它解决的问题：**把三个异构的 Qoder 上游统一成一套标准的 OpenAI / Anthropic 兼容 API**，让 Claude Code、CC Switch、OpenAI SDK 等客户端无需感知上游差异。
 
 - 下游协议 ↔ 内部语言 ↔ 上游 Provider 三层解耦：协议适配器只消费 Canonical Event，Provider 适配器只产出 Canonical Event，两者互不感知（依赖方向由 CI 强制）。
-- 显式模型路由是唯一路由策略：别名 → `{ provider, model }`，未命中直通默认 Provider；**没有自动 fallback**，任何上游失败原样报错。
-- 全部离线可验证：89 个测试、fake 上游、无凭证 demo。
+- 显式模型路由把别名映射到 `{ provider, model }`。未命中时直通默认 Provider，失败不换路。
+- 无凭证 demo 和离线测试覆盖本地 HTTP、协议转换与故障处理。实际服务兼容性另见验证矩阵。
 
 ## Architecture
 
@@ -40,7 +40,15 @@ OpenAI Chat / Responses / Anthropic Messages
 pnpm install && pnpm demo
 ```
 
-三条链路的上游替换为本地 fake（复用 `test/fixtures` 的真实 SSE 抓包），server、协议序列化与模型路由走的都是生产代码路径；自动向三个下游端点各发一路流式请求并原样打印 wire。不需要 Qoder 账号，不需要任何 API Key。
+从工作区根目录运行，使用 Node 24.21+ 和 pnpm 12.6.0。演示用随机回环端口、本地 fake 和 `apps/gateway/test/fixtures` 中的样本。它按顺序打印下列请求和原始帧，三路完成才退出 0。任一路 HTTP 或流内失败都退出 1。
+
+| 客户端别名 | 目标与响应中的 `model` | 本例完整输出的标志 |
+| --- | --- | --- |
+| `demo-gateway` | gateway → `auto` | Chat 返回 `Hello`，`finish_reason=stop` 后有 `[DONE]` |
+| `demo-cli` | cli → `demo` | Responses 返回 `Hello, CLI`，`response.completed` 后有 `[DONE]` |
+| `demo-cloud` | cloudAgents → `demo` | Messages 返回 `Hello, world`，`message_delta` 后有 `message_stop` |
+
+**接入排查**　先用别名查 `QODER_MODEL_ROUTES` 和启动时注册的 Provider。响应中的模型名可能跨 Provider 重名。遇到 400，检查目标模型和 tools 等能力。模型列表变短时看本地 `[models]` 提示。HTTP 200 仍可能包含错误，Chat 的 `[DONE]` 只表示传输结束。遇到 `error`、`response.failed` 或缺少成功终态，请丢弃未完成的工具调用。详见 [路由](docs/04-模型路由.md) 和 [断流与取消](docs/05-sse-错误-abort-usage.md)。
 
 ## Compatibility Matrix
 
@@ -52,7 +60,7 @@ pnpm install && pnpm demo
 | Tools    | OpenAI 风格原生通道（未真机验证）       | 显式不支持                   | 显式不支持                      |
 | Thinking | `reasoning_content`（未真机验证）       | reasoning part               | 显式不支持                      |
 | 模型     | 动态目录 + 兜底表                       | CLI model level              | `QODER_MODEL_MAP` 别名          |
-| 成熟度   | **实验性**（逆向协议，随时漂移）        | 依赖本机 CLI 版本            | 已验证（v0.1 起）               |
+| 成熟度   | **实验性**（协议可能漂移）             | 本轮仅用 fake CLI            | 本轮为 fixture，真机记录限 v0.1 |
 
 各能力的验证分级（verified / fixture verified / experimental / unverified）与逐格证据索引见 [docs/06-测试与验证矩阵](docs/06-测试与验证矩阵.md)。三条链路的账号体系、额度来源、模型语义完全隔离：**没有 Provider 自动 fallback**，失败直接返回清晰错误。
 
@@ -74,7 +82,7 @@ npm run start:cli            # qodercli 子进程
 npm run start:cloud-agents   # Cloud Agents
 ```
 
-默认监听 `http://127.0.0.1:8320`（只绑定 loopback，`HOST`/`PORT` 可覆盖）。
+以上命令从根目录转发到 `apps/gateway`，配置文件放在该包的 `.env`。每个启动项只注册选定的 Provider。默认监听 `http://127.0.0.1:8320`（`HOST`/`PORT` 可覆盖）。
 
 - **gateway**：`QODER_GATEWAY_PAT` 必填（缺失 fail fast）；模型名用动态目录 display name，缺省走 `is_default` 项。**实验性**：协议形状级验证（假上游 + 差分 golden），未真实账号端到端验证；协议漂移时首先怀疑 tools / thinking。
 - **cli**：前置 `qodercli login`；每次请求独立子进程，不经 shell；Windows npm shim 限制见 [docs/02-三-provider-链路](docs/02-三-provider-链路.md)。
@@ -99,13 +107,13 @@ QODER_MODEL_ROUTES='{
 pnpm test
 ```
 
-89 个用例，全部离线：characterization（v0.1 行为冻结）、provider 合同套件、协议 golden、差分校验（codec 对 Python 参考实现、cloudAgents 对 legacy runTurn）、故障注入（上游 500/401、malformed SSE、流中错误、abort、超时、空 body、非零退出）、路由集成与对抗审查闭环。真实凭证的 live smoke 入口在 `test/live/gatewayLive.ts`（输出全程脱敏，默认不运行）。
+根目录执行离线测试，包含 characterization、Provider 合同、协议 golden、差分校验、故障注入与路由集成。只跑六种客户端组合与能力拒绝可用 `node --test apps/gateway/test/server/sdk.test.ts`。默认不运行 live smoke。
 
 ## Limitations
 
 - Gateway 全链路 **experimental**：协议逆向而来，随时漂移；tools / thinking 未真机验证。
-- 模型目录拉取失败静默兜底（可观测性缺口，已知）。
-- malformed SSE 的 raw-text 泄漏为 v0.1 已知 wart（characterization 锁定）。
+- Gateway 目录失败时可能显示旧缓存或静态表。目录可见不保证推理可用。
+- Cloud 旧协议可能把非 JSON delta 当作正文，显式错误消息也可能含内部信息。避免直接转存原始流。详见 [兼容边界](docs/06-测试与验证矩阵.md)。
 - 不实现：账号池、额度共享、限流绕过、多租户、数据库、Web 控制台。
 
 完整分级与证据：[docs/06-测试与验证矩阵](docs/06-测试与验证矩阵.md)。

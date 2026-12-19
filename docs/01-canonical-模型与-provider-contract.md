@@ -63,8 +63,8 @@ modelDiscovery / usage / resume。
 
 `assertCapability(capabilities, request)` 是唯一的拒绝路径，**不做隐式降级**：
 
-- 请求带 tools 且 `tools === "none"` → `UNSUPPORTED_CAPABILITY`
-- 请求带 reasoningEffort 且 `thinking === "none"` → `UNSUPPORTED_CAPABILITY`
+- 请求带工具定义、调用历史或工具结果，且 `tools === "none"` 时返回 `UNSUPPORTED_CAPABILITY`。
+- 请求指定 `reasoningEffort` 或 `thinkingRequested: true`，且 `thinking === "none"` 时返回 `UNSUPPORTED_CAPABILITY`。可选布尔值 `thinkingRequested` 表示只知道调用方请求了思考，不推断强度。
 - 请求含 image part 且 `vision === "none"` → `UNSUPPORTED_CAPABILITY`
 
 降级类转换（如 OpenAI `image_url` → 占位文本）发生在协议入站解析层并在
