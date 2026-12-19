@@ -19,14 +19,15 @@ import { CloudAgentsClient, SessionStore } from "../src/providers/cloudAgents/cl
 import { CloudAgentsProvider } from "../src/providers/cloudAgents/index.ts";
 import { normalizeCloudBaseUrl } from "../src/providers/cloudAgents/config.ts";
 import { loadConfig } from "../src/config.ts";
+import { createSseParser } from "../src/sse.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.join(here, "..");
 
-async function listenOnRandomPort(server: import("node:http").Server): Promise<number> {
+async function listenOnRandomPort<T extends import("node:http").Server>(server: T): Promise<T> {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  return (server.address() as AddressInfo).port;
+  return server;
 }
 
 // 把一条流式响应的原始 wire 打到终端（SSE 事件块原样，含 [DONE]）。
@@ -50,9 +51,26 @@ async function streamToConsole(
   console.log(`◀ HTTP ${response.status} ${response.headers.get("content-type") ?? ""}\n`);
   if (!response.body) throw new Error(`empty body: HTTP ${response.status}`);
   const decoder = new TextDecoder();
-  for await (const chunk of response.body)
-    process.stdout.write(decoder.decode(chunk, { stream: true }));
+  const parser = createSseParser();
+  const events = [];
+  for await (const chunk of response.body) {
+    process.stdout.write(chunk);
+    events.push(...parser.push(decoder.decode(chunk, { stream: true })));
+  }
   console.log();
+  if (!response.ok) throw new Error(`${request.path}: HTTP ${response.status}`);
+  const frames = events.map(({ data }) => (data === "[DONE]" ? data : JSON.parse(data)));
+  const last = frames.at(-1);
+  const complete =
+    request.path === "/v1/messages"
+      ? last?.type === "message_stop"
+      : last === "[DONE]" &&
+        (request.path === "/v1/responses"
+          ? frames.at(-2)?.type === "response.completed"
+          : frames.some((f) => f.choices?.[0]?.finish_reason === "stop"));
+  if (!complete || frames.some((f) => f.error || f.type === "response.failed")) {
+    throw new Error(`${request.path}: 流失败或缺少成功终态`);
+  }
 }
 
 async function main(): Promise<void> {
@@ -60,10 +78,10 @@ async function main(): Promise<void> {
 
   // 1. 两个 HTTP 假上游（gateway 私有协议 / cloudAgents 官方 API）；cli 链路的
   //    fake 是可执行脚本（fakeCli.ts），由 CliProvider 以子进程方式拉起。
-  const fakeGateway = createFakeGateway({ sseFixture: "text.sse" });
-  const fakeCloud = createFakeCloud({ fixture: "deltas.sse" });
-  const gatewayPort = await listenOnRandomPort(fakeGateway);
-  const cloudPort = await listenOnRandomPort(fakeCloud);
+  await using fakeGateway = await listenOnRandomPort(createFakeGateway({ sseFixture: "text.sse" }));
+  await using fakeCloud = await listenOnRandomPort(createFakeCloud({ fixture: "deltas.sse" }));
+  const gatewayPort = (fakeGateway.address() as AddressInfo).port;
+  const cloudPort = (fakeCloud.address() as AddressInfo).port;
 
   // 2. 三条链路的 Provider 与模型路由（显式路由是唯一路由方式）。
   const registry = createProviderRegistry();
@@ -120,14 +138,16 @@ async function main(): Promise<void> {
   });
 
   // 3. 生产 server：与 npm start 同一条代码路径。
-  const server = createServer(loadConfig(), {
-    providerRegistry: registry,
-    modelRoutes,
-    defaultProviderId: "gateway",
-    qoderClient: cloudClient,
-    sessionStore: cloudSessions,
-  });
-  const port = await listenOnRandomPort(server);
+  await using server = await listenOnRandomPort(
+    createServer(loadConfig({ PROXY_API_KEY: "demo-key" }), {
+      providerRegistry: registry,
+      modelRoutes,
+      defaultProviderId: "gateway",
+      qoderClient: cloudClient,
+      sessionStore: cloudSessions,
+    }),
+  );
+  const port = (server.address() as AddressInfo).port;
 
   // 4. 三个下游协议各发一路流式请求，wire 原样输出。
   await streamToConsole(
@@ -173,10 +193,6 @@ async function main(): Promise<void> {
       `流式拉取 ${fakeCloud.state.streamRequests} 次。`,
   );
   console.log("demo 结束：三条链路全部走通，全程无凭证。\n");
-
-  server.close();
-  fakeGateway.close();
-  fakeCloud.close();
 }
 
 main().catch((error) => {

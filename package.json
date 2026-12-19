@@ -3,6 +3,11 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "demo": "pnpm --filter qoder-proxy-api run demo",
+    "start": "pnpm --filter qoder-proxy-api run start",
+    "start:cli": "pnpm --filter qoder-proxy-api run start:cli",
+    "start:cloud-agents": "pnpm --filter qoder-proxy-api run start:cloud-agents",
+    "setup:cloudAgents": "pnpm --filter qoder-proxy-api run setup:cloudAgents",
     "test": "pnpm -r test",
     "check": "pnpm -r check",
     "format:check": "pnpm -r format:check"
