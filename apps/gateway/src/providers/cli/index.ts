@@ -90,7 +90,14 @@ export class CliProvider {
         timeoutMs: this.config.timeoutMs,
         cwd: workspace || undefined,
       });
-      for (const event of parseJsonlOutput(stdout, parser.parseLine)) {
+      const events = parseJsonlOutput(stdout, parser.parseLine);
+      if (!events.length) {
+        throw new ProviderError(
+          ERROR_CODES.PROVIDER_PROTOCOL_ERROR,
+          "CLI returned no recognizable events. Check CLI version and stream-json output.",
+        );
+      }
+      for (const event of events) {
         yield event;
         if (event.type === "message.end") return;
       }

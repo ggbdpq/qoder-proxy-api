@@ -15,6 +15,9 @@ if (prompt.includes("echo-settings")) {
   console.log(
     JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text }] } }),
   );
+} else if (prompt.includes("init-only")) {
+  console.log('{"type":"system","subtype":"init"}');
+  console.log("unrecognized line");
 } else if (prompt.includes("hang")) {
   setTimeout(() => process.exit(0), 30000);
 } else if (prompt.includes("exit3")) {

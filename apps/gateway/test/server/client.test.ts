@@ -37,6 +37,20 @@ test("接入 首次发送失败后同键重试，已有历史仍可复用", asyn
   assert.equal(gw.state.chatRequests.length, 0);
 });
 
+test("接入 CLI 零退出但空输出不能伪装成功", async (t) => {
+  const { origin, gw, cloud } = await fakeRoutes(t);
+  for (const stream of [false, true]) {
+    const send = (input: string) => post(origin, responses, { model: "local", input, stream });
+    const ok = await send("normal");
+    assert.equal(ok.status, 200);
+    assert.match(await ok.text(), /Hello/);
+    const response = await send("init-only");
+    assert.equal(response.status, 500);
+    assert.match((await response.json()).error.message, /stream-json/);
+  }
+  assert.equal(gw.state.chatRequests.length + cloud.state.sessions.length, 0);
+});
+
 function frame(delta: object, finish_reason?: string) {
   return (
     "data: " +
