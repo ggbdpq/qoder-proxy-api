@@ -132,8 +132,9 @@ export class GatewayProvider {
     }
 
     const body = buildChatRequestBody(request, model);
-    const openTools = new Set<number>();
+    const openTools = new Map<number, string>();
     let truncated = false;
+    let pending = false;
     let inputTokens = 0,
       outputTokens = 0;
 
@@ -143,6 +144,10 @@ export class GatewayProvider {
       })) {
         const parsed = parseEnvelope(line);
         if (!parsed) continue;
+        if (parsed.done) {
+          pending = false;
+          break;
+        }
         if (parsed.authError) {
           yield { type: "error", error: parsed.authError };
           return;
@@ -152,13 +157,15 @@ export class GatewayProvider {
           return;
         }
         const delta = extractEnvelopeDelta(parsed.body);
+        if (delta.text || delta.thinking || delta.toolCalls.length) pending = true;
+        if (delta.finished) pending = false;
         if (delta.truncated) truncated = true;
         if (delta.thinking) yield { type: "thinking.delta", text: delta.thinking };
         if (delta.text) yield { type: "text.delta", text: delta.text };
         for (const call of delta.toolCalls) {
           const index = typeof call.index === "number" ? call.index : 0;
           if (!openTools.has(index)) {
-            openTools.add(index);
+            openTools.set(index, "");
             yield {
               type: "tool.start",
               index,
@@ -167,6 +174,7 @@ export class GatewayProvider {
             };
           }
           if (typeof call.function?.arguments === "string" && call.function.arguments) {
+            openTools.set(index, openTools.get(index)! + call.function.arguments);
             yield { type: "tool.arguments.delta", index, json: call.function.arguments };
           }
         }
@@ -177,7 +185,22 @@ export class GatewayProvider {
           yield { type: "usage", inputTokens, outputTokens };
         }
       }
-      for (const index of [...openTools].sort((a, b) => a - b)) {
+      if (pending) {
+        throw new ProviderError(
+          ERROR_CODES.PROVIDER_PROTOCOL_ERROR,
+          "gateway stream ended without finish_reason or [DONE]",
+        );
+      }
+      // 同一批调用全部校验通过后再结束，避免已关闭的调用被提前执行。
+      for (const args of openTools.values()) {
+        if (!validToolArguments(args)) {
+          throw new ProviderError(
+            ERROR_CODES.PROVIDER_PROTOCOL_ERROR,
+            "Invalid or incomplete gateway tool arguments",
+          );
+        }
+      }
+      for (const index of [...openTools.keys()].sort((a, b) => a - b)) {
         yield { type: "tool.end", index };
       }
       yield {
@@ -187,6 +210,15 @@ export class GatewayProvider {
     } catch (error) {
       yield { type: "error", error: toProviderError(error, context.signal) };
     }
+  }
+}
+
+function validToolArguments(args: string): boolean {
+  try {
+    const value: unknown = JSON.parse(args);
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+  } catch {
+    return false;
   }
 }
 

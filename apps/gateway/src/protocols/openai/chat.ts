@@ -49,13 +49,15 @@ export async function handleChatCompletions({
 
   const id = wireId("chatcmpl");
   if (body.stream) {
-    beginSse(res);
-    writeSseData(res, chatChunk(id, model, { role: "assistant" }));
     let usage: UsageEvent | undefined;
     let finishReason: string = FINISH_REASON.stop;
     // Canonical tool index → 下游 tool_calls[].index，按 tool.start 出现顺序编号。
     const toolIndex = new Map<number, number>();
     for await (const event of run.stream(request)) {
+      if (!res.headersSent) {
+        beginSse(res);
+        writeSseData(res, chatChunk(id, model, { role: "assistant" }));
+      }
       switch (event.type) {
         case "text.delta":
           writeSseData(res, chatChunk(id, model, { content: event.text }));

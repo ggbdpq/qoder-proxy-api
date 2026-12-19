@@ -3,7 +3,8 @@
 import http from "node:http";
 import type { IncomingMessage } from "node:http";
 import { aggregateStream } from "../core/aggregate.ts";
-import { ERROR_CODES, ProviderError } from "../core/errors.ts";
+import { ERROR_CODES, ProviderError, toProviderError } from "../core/errors.ts";
+import type { ProviderEvent } from "../core/events.ts";
 import { createProviderContext } from "../core/request.ts";
 import type { CanonicalRequest } from "../core/request.ts";
 import type { QoderProvider } from "../core/provider.ts";
@@ -129,7 +130,8 @@ export function createServer(config: AppConfig = loadConfig(), deps: ServerDeps 
         res.end();
         return;
       }
-      const message = error instanceof Error ? error.message : "";
+      const message =
+        error instanceof HttpError || error instanceof ProviderError ? error.message : "";
       writeOpenAIError(
         res,
         mapped.status,
@@ -201,14 +203,63 @@ function createRunner(
     conversationId: conversationId || undefined,
     signal,
   });
+  // 第一帧之前保留 HTTP 错误映射。之后将异常和意外 EOF 统一交给协议错误帧。
+  async function* stream(request: CanonicalRequest): AsyncGenerator<ProviderEvent> {
+    let started = false;
+    try {
+      for await (const event of provider.stream(request, context)) {
+        if (event.type === "error") throw event.error;
+        started = true;
+        yield event;
+        if (event.type === "message.end") return;
+      }
+      throw new ProviderError(
+        ERROR_CODES.PROVIDER_PROTOCOL_ERROR,
+        "upstream ended without message.end",
+      );
+    } catch (error) {
+      const failure = clientError(toProviderError(error, signal), request);
+      if (!started) throw failure;
+      yield { type: "error", error: failure };
+    }
+  }
   return {
-    aggregate(request: CanonicalRequest) {
-      return aggregateStream(provider.stream(request, context));
+    aggregate(request) {
+      return aggregateStream(stream(request));
     },
-    stream(request: CanonicalRequest) {
-      return provider.stream(request, context);
-    },
+    stream,
   };
+}
+
+// 网络异常、命令行 stderr 及解析器报错可能包含原始输入，不能照搬到 wire。
+function clientError(error: ProviderError, request: CanonicalRequest) {
+  switch (error.code) {
+    case ERROR_CODES.PROVIDER_UNAVAILABLE:
+      return new ProviderError(
+        error.code,
+        error.status
+          ? `Qoder HTTP ${error.status}`
+          : "Provider unavailable. Check the selected provider's configuration and connection.",
+      );
+    case ERROR_CODES.PROVIDER_AUTH_ERROR:
+      return new ProviderError(
+        error.code,
+        "Provider authentication failed. Check the selected provider's credentials.",
+      );
+    case ERROR_CODES.PROVIDER_PROTOCOL_ERROR:
+      if (
+        (request.system &&
+          typeof request.system === "string" &&
+          error.message.includes(request.system)) ||
+        request.messages.some(
+          ({ content }) =>
+            typeof content === "string" && content && error.message.includes(content),
+        )
+      ) {
+        return new ProviderError(error.code, "Upstream protocol error");
+      }
+  }
+  return error;
 }
 
 // ProviderError → 下游 HTTP 语义。上游失败保持 500（v0.1 行为）；

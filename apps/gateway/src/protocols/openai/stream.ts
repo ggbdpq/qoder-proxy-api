@@ -59,11 +59,15 @@ export function responseCreated(id: string, model: string) {
   };
 }
 
+function textItemId(id: string, index: number) {
+  return index === 0 ? `msg_${id}` : `msg_${id}_${index}`;
+}
+
 export function outputTextDelta(id: string, delta: string, outputIndex = 0) {
   return {
     type: "response.output_text.delta",
     response_id: id,
-    item_id: `msg_${id}`,
+    item_id: textItemId(id, outputIndex),
     output_index: outputIndex,
     content_index: 0,
     delta,
@@ -74,7 +78,7 @@ export function outputTextDone(id: string, outputIndex = 0) {
   return {
     type: "response.output_text.done",
     response_id: id,
-    item_id: `msg_${id}`,
+    item_id: textItemId(id, outputIndex),
     output_index: outputIndex,
     content_index: 0,
   };

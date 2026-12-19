@@ -147,12 +147,10 @@ export async function handleResponses({
 
   const id = wireId("resp");
   if (body.stream) {
-    beginSse(res);
-    writeSseData(res, responseCreated(id, model));
     let usage: UsageEvent | undefined;
     let stopReason: string | undefined;
     // 同一时刻只有一个打开的 item，换类型时先收尾上一个；output_index 按出现顺序编号。
-    // ponytail: 假设上游工具调用按顺序到达（不交错）；交错的并行工具调用需按 index 分别维护。
+    // 交错参数已由 serialBlocks 按工具索引排好。
     // 初值用断言：current 只在闭包 switchTo 里赋值，直接写 `= null` 会被控制流收窄成 never。
     let current = null as OpenItem | null;
     let nextIndex = 0;
@@ -165,6 +163,10 @@ export async function handleResponses({
     };
 
     for await (const event of serialBlocks(run.stream(request))) {
+      if (!res.headersSent) {
+        beginSse(res);
+        writeSseData(res, responseCreated(id, model));
+      }
       switch (event.type) {
         case "text.delta":
           switchTo("message", (i) => messageItem(res, id, i)).delta(event.text);

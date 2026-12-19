@@ -6,7 +6,10 @@ import { loadConfig } from "../../src/config.ts";
 import { createServer } from "../../src/server/server.ts";
 import { createProviderRegistry } from "../../src/routing/providerRegistry.ts";
 
+const chat = "/v1/chat/completions";
 const responses = "/v1/responses";
+const messages = "/v1/messages";
+const question = { role: "user", content: "lookup" };
 
 test("接入 首次发送失败后同键重试，已有历史仍可复用", async (t) => {
   const { origin, agents, cloud, gw } = await fakeRoutes(t);
@@ -32,6 +35,74 @@ test("接入 首次发送失败后同键重试，已有历史仍可复用", asyn
     ["sess_2", "sess_2"],
   );
   assert.equal(gw.state.chatRequests.length, 0);
+});
+
+function frame(delta: object, finish_reason?: string) {
+  return (
+    "data: " +
+    JSON.stringify({ statusCodeValue: 200, body: { choices: [{ delta, finish_reason }] } })
+  );
+}
+
+test("接入 gateway 损坏信封不能把两侧文字拼成完整回答", async (t) => {
+  const { origin, gateway } = await fakeRoutes(t);
+  const send = (stream: boolean) =>
+    post(origin, responses, { model: "fast", input: "abc", stream });
+  let middle = "data: ping";
+  gateway.client.streamEvents = async function* () {
+    yield frame({ content: "A" });
+    yield middle;
+    yield frame({ content: "C" }, "stop");
+    yield "data: [DONE]";
+  };
+  assert.equal((await (await send(false)).json()).output_text, "AC");
+  middle = 'data: {"statusCodeValue":200,"body":"[DONE]"}';
+  assert.equal((await (await send(false)).json()).output_text, "A");
+  for (middle of [
+    'data: {"statusCodeValue":200,"body":"{synthetic-broken"}',
+    'data: {"body":{"choices":[synthetic-broken',
+  ]) {
+    const wire = await (await send(true)).text();
+    assert.doesNotMatch(wire, /synthetic-broken|response.completed/);
+    const frames = sse(wire);
+    assert.equal(frames.at(-1).type, "response.failed");
+    assert.equal(frames.at(-1).response.error.code, "PROVIDER_PROTOCOL_ERROR");
+    assert.equal((await send(false)).status, 500);
+  }
+});
+
+test("接入 JSON 参数残缺不能生成可执行的工具终态", async (t) => {
+  const { origin, gateway } = await fakeRoutes(t);
+  let args = '{"n":';
+  gateway.client.streamEvents = async function* () {
+    yield frame(
+      { tool_calls: [{ index: 0, id: "c", function: { name: "lookup", arguments: args } }] },
+      "tool_calls",
+    );
+    yield "data: [DONE]";
+  };
+  for (const path of [chat, responses, messages]) {
+    const send = (stream: boolean) =>
+      post(origin, path, {
+        model: "fast",
+        stream,
+        ...(path === responses ? { input: "q" } : { messages: [question], max_tokens: 20 }),
+      });
+    args = "{}";
+    assert.equal((await send(false)).status, 200);
+    args = '{"n":';
+    const wire = await (await send(true)).text();
+    const frames = sse(wire);
+    assert.ok(
+      frames.some((f) => f.error || f.type === "response.failed"),
+      path,
+    );
+    assert.doesNotMatch(
+      wire,
+      /arguments\.done|response\.completed|message_stop|"finish_reason":"tool_calls"/,
+    );
+    assert.equal((await send(false)).status, 500);
+  }
 });
 
 test("接入 显式路由空目标不能偷偷改为默认模型", async (t) => {

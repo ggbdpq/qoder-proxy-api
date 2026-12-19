@@ -29,6 +29,7 @@ interface EnvelopeWrapper {
 }
 
 export interface ParsedEnvelope {
+  done?: boolean;
   authError?: ProviderError;
   error?: ProviderError;
   body?: GatewayEnvelopeBody;
@@ -42,6 +43,7 @@ interface GatewayDelta {
 }
 
 interface GatewayChoiceDelta {
+  index?: number;
   finish_reason?: string;
   delta?: GatewayDelta;
 }
@@ -52,15 +54,26 @@ export interface GatewayToolCallDelta {
   function?: { name?: string; arguments?: string };
 }
 
+function invalidEnvelope(): ParsedEnvelope {
+  return {
+    error: new ProviderError(
+      ERROR_CODES.PROVIDER_PROTOCOL_ERROR,
+      "Invalid JSON in gateway stream envelope",
+    ),
+  };
+}
+
 export function parseEnvelope(line: string): ParsedEnvelope | null {
   if (!line?.startsWith("data:")) return null;
   const raw = line.slice(5).trim();
   if (!raw) return null;
+  if (raw === "[DONE]") return { done: true };
   let wrapper: EnvelopeWrapper;
   try {
     wrapper = JSON.parse(raw);
   } catch {
-    return null; // 心跳/注释等非 JSON 行跳过
+    // 保留纯文本心跳，损坏的 JSON 信封不能被当成心跳吞掉。
+    return raw.startsWith("{") ? invalidEnvelope() : null;
   }
   if (!wrapper || typeof wrapper !== "object") return null;
 
@@ -83,10 +96,12 @@ export function parseEnvelope(line: string): ParsedEnvelope | null {
   }
   let body = wrapper.body;
   if (typeof body === "string") {
+    if (!body.trim()) return null;
+    if (body.trim() === "[DONE]") return { done: true };
     try {
       body = JSON.parse(body);
     } catch {
-      return null;
+      return invalidEnvelope();
     }
   }
   if (!body || typeof body !== "object") return null;
@@ -100,10 +115,7 @@ export function parseEnvelope(line: string): ParsedEnvelope | null {
   }
   if (body.error) {
     return {
-      error: new ProviderError(
-        ERROR_CODES.PROVIDER_PROTOCOL_ERROR,
-        typeof body.error?.message === "string" ? body.error.message : "gateway stream error",
-      ),
+      error: new ProviderError(ERROR_CODES.PROVIDER_PROTOCOL_ERROR, "gateway stream error"),
     };
   }
   return { body };
@@ -116,24 +128,25 @@ export function extractEnvelopeDelta(body: GatewayEnvelopeBody | undefined): {
   thinking: string;
   toolCalls: GatewayToolCallDelta[];
   truncated: boolean;
+  finished: boolean;
 } {
   const choices: GatewayChoiceDelta[] = Array.isArray(body?.choices) ? body.choices : [];
-  let text = "";
-  let thinking = "";
-  let truncated = false;
-  const toolCalls: GatewayToolCallDelta[] = [];
-  for (const choice of choices) {
-    if (choice?.finish_reason === "length") truncated = true;
-    const delta = choice?.delta;
-    if (!delta || typeof delta !== "object") continue;
-    if (typeof delta.content === "string" && delta.content) text += delta.content;
-    if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
-      thinking += delta.reasoning_content;
-    }
-    if (Array.isArray(delta.tool_calls))
-      for (const tool of delta.tool_calls) if (isRecord(tool)) toolCalls.push(tool);
+  const choice = choices[0];
+  // Canonical 只有一条回答通道，不能把其他候选的正文和工具参数混入其中。
+  if (choices.length > 1 || (choice?.index != null && choice.index !== 0)) {
+    throw new ProviderError(
+      ERROR_CODES.PROVIDER_PROTOCOL_ERROR,
+      "Unexpected gateway choice, only n=1 is supported",
+    );
   }
-  return { text, thinking, toolCalls, truncated };
+  const delta = choice?.delta;
+  return {
+    text: typeof delta?.content === "string" ? delta.content : "",
+    thinking: typeof delta?.reasoning_content === "string" ? delta.reasoning_content : "",
+    toolCalls: Array.isArray(delta?.tool_calls) ? delta.tool_calls.filter(isRecord) : [],
+    truncated: choice?.finish_reason === "length",
+    finished: !!choice?.finish_reason,
+  };
 }
 
 // usage 信封（流末尾 choices 为空、usage 有值）：真实样本为

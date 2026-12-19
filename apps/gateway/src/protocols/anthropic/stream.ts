@@ -1,5 +1,6 @@
 // Anthropic Messages 流式 wire 事件构造器。
 import type { ProviderError } from "../../core/errors.ts";
+import type { UsageEvent } from "../../core/events.ts";
 
 export function messageStart(id: string, model: string) {
   return {
@@ -53,11 +54,11 @@ export function contentBlockStop(index: number) {
   return { type: "content_block_stop", index };
 }
 
-export function messageDelta(stopReason: string = "end_turn", outputTokens: number = 0) {
+export function messageDelta(stopReason: string, usage?: UsageEvent) {
   return {
     type: "message_delta",
     delta: { stop_reason: stopReason, stop_sequence: null },
-    usage: { output_tokens: outputTokens },
+    usage: { input_tokens: usage?.inputTokens, output_tokens: usage?.outputTokens ?? 0 },
   };
 }
 

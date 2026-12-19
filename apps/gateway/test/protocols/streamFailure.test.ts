@@ -6,6 +6,9 @@ import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { createServer } from "../../src/server/server.ts";
 import { createFakeCloud } from "../helpers/fakeCloud.ts";
+import { fakeRoutes, post, sse } from "../helpers/http.ts";
+import { ProviderError } from "../../src/core/errors.ts";
+import type { ProviderEvent } from "../../src/core/events.ts";
 
 interface StartStackOptions {
   fixture?: string;
@@ -182,3 +185,58 @@ test("client disconnect aborts the upstream stream and server stays healthy", as
     stack.close();
   }
 });
+
+for (const fault of ["before", "event", "throw", "eof", "gateway-eof"]) {
+  test("HTTP 终态 " + fault, async (t) => {
+    const { origin, gateway, cloud } = await fakeRoutes(t);
+    const failure = new ProviderError("PROVIDER_TIMEOUT", "timeout");
+    const calls =
+      fault === "gateway-eof"
+        ? t.mock.method(gateway.client, "streamEvents", async function* () {
+            yield 'data: {"body":{"choices":[{"delta":{"content":"prefix"}}]}}';
+          })
+        : t.mock.method(gateway, "stream", async function* (): AsyncGenerator<ProviderEvent> {
+            if (fault === "before") throw failure;
+            yield { type: "text.delta", text: "prefix" };
+            if (fault === "throw") throw failure;
+            if (fault === "event") {
+              yield { type: "error", error: failure };
+              yield { type: "message.end", stopReason: "stop" };
+            }
+          });
+    for (const path of ["chat/completions", "responses", "messages"]) {
+      const body =
+        path === "responses"
+          ? { input: "hi" }
+          : { messages: [{ role: "user", content: "hi" }], max_tokens: 64 };
+      for (const stream of [true, false]) {
+        const res = await post(origin, "/v1/" + path, { ...body, model: "fast", stream });
+        const wire = await res.text();
+        if (!stream || fault === "before") {
+          assert.equal(res.status, 500, wire);
+          assert.match(res.headers.get("content-type")!, /application\/json/);
+          assert.equal(JSON.parse(wire).error.type, "server_error");
+          continue;
+        }
+        assert.equal(res.status, 200);
+        assert.match(res.headers.get("content-type")!, /text\/event-stream/);
+        assert.equal(wire.match(/prefix/g)?.length, 1);
+        assert.doesNotMatch(wire, /response.completed|message_stop|"finish_reason":"|HTTP\/1/);
+        const frames = sse(wire);
+        const code = fault.endsWith("eof") ? "PROVIDER_PROTOCOL_ERROR" : "PROVIDER_TIMEOUT";
+        if (path === "chat/completions") {
+          assert.equal(frames.at(-1), "[DONE]");
+          assert.equal(frames.at(-2)?.error?.code, code);
+        } else if (path === "responses") {
+          assert.equal(frames.at(-1).type, "response.failed");
+          assert.equal(frames.at(-1).response.error.code, code);
+        } else {
+          assert.equal(frames.at(-1).type, "error");
+          assert.match(wire, /event: error\ndata: /);
+        }
+      }
+    }
+    assert.equal(calls.mock.callCount(), 6);
+    assert.equal(cloud.state.messages.length, 0);
+  });
+}

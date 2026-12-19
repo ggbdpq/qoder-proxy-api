@@ -60,8 +60,6 @@ export async function handleAnthropicMessages({
 
   const id = wireId("msg");
   if (body.stream) {
-    beginSse(res);
-    writeAnthropicSse(res, "message_start", messageStart(id, model));
     let usage: UsageEvent | undefined;
     let stopReason: string = STOP_REASON.stop;
     // 同一时刻只有一个打开的 content block，换类型时先 stop 上一个；index 按出现顺序编号。
@@ -80,6 +78,10 @@ export async function handleAnthropicMessages({
     };
 
     for await (const event of serialBlocks(run.stream(request))) {
+      if (!res.headersSent) {
+        beginSse(res);
+        writeAnthropicSse(res, "message_start", messageStart(id, model));
+      }
       switch (event.type) {
         case "text.delta":
           openBlock("text", TEXT_BLOCK);
@@ -129,7 +131,7 @@ export async function handleAnthropicMessages({
     // 没有任何内容块时保持 v0.1 的空 text 块。
     if (index === -1) openBlock("text", TEXT_BLOCK);
     closeBlock();
-    writeAnthropicSse(res, "message_delta", messageDelta(stopReason, usage?.outputTokens ?? 0));
+    writeAnthropicSse(res, "message_delta", messageDelta(stopReason, usage));
     writeAnthropicSse(res, "message_stop", messageStop());
     res.end();
     return;

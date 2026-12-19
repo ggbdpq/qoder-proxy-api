@@ -7,6 +7,7 @@ import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { createServer } from "../../src/server/server.ts";
 import { createFakeCloud } from "../helpers/fakeCloud.ts";
+import { fakeRoutes, post as send } from "../helpers/http.ts";
 
 const ID_LIKE = /^(?:(?:msg_)?(?:chatcmpl|resp)_[a-z0-9]+|msg_[a-z0-9]{10,})$/;
 
@@ -558,4 +559,90 @@ test("无效 messages 与缺少实际输入的请求都返回 400", async () => 
   } finally {
     await stack.close();
   }
+});
+
+const token = "SYN_TOKEN_739";
+const prompt = "SYN_TEXT_184";
+const internal = "SYN_DIAG_502";
+const markers = /SYN_TOKEN_739|SYN_TEXT_184|SYN_DIAG_502/;
+
+test("health、解析错误和日志不回显凭证和请求片段", async (t) => {
+  const logs: string[] = [];
+  for (const method of ["log", "error", "warn"] as const)
+    t.mock.method(console, method, (...args: unknown[]) => logs.push(args.join(" ")));
+  const stack = await startStack({
+    config: { qoderAccessToken: token, proxyApiKey: token + "-proxy" },
+  });
+  t.after(stack.close);
+  const health = await fetch(stack.origin + "/health");
+  assert.equal(health.status, 200);
+  assert.doesNotMatch(await health.text(), markers);
+  const bad = await fetch(stack.origin + "/v1/responses", {
+    method: "POST",
+    headers: { authorization: "Bearer " + token + "-proxy" },
+    body: prompt,
+  });
+  assert.equal(bad.status, 400);
+  assert.doesNotMatch(await bad.text(), markers);
+  assert.doesNotMatch(logs.join(" "), markers);
+});
+
+for (const fault of ["gateway", "cloud", "cloud-echo", "cloud-prompt", "exception", "cli"]) {
+  test("HTTP 与流内错误不回显诊断 " + fault, async (t) => {
+    const diagnostic = token + " " + prompt + " " + internal;
+    const error =
+      fault === "cloud-echo"
+        ? { message: token }
+        : fault === "cloud-prompt"
+          ? { message: prompt }
+          : { details: diagnostic };
+    const wire =
+      'event: agent.message.delta\ndata: {"delta":{"text":"正常"}}\n\nevent: session.error\ndata: ' +
+      JSON.stringify({ error }) +
+      "\n\n";
+    const logs: string[] = [];
+    for (const method of ["log", "warn", "error"] as const)
+      t.mock.method(console, method, (...args: unknown[]) => logs.push(args.join(" ")));
+    const { origin, gateway, cloud, agents } = await fakeRoutes(t, undefined, wire);
+    agents.client.accessToken = token;
+    gateway.client.streamEvents = async function* () {
+      yield 'data: {"body":{"choices":[{"delta":{"content":"正常"}}]}}';
+      if (fault === "exception") throw Error(diagnostic);
+      yield "data: " + JSON.stringify({ body: { error: { message: diagnostic } } });
+    };
+    const model = fault.startsWith("cloud") ? "remote" : fault === "cli" ? "local" : "fast";
+    for (const stream of [false, true]) {
+      for (const path of ["responses", "chat/completions", "messages"]) {
+        const text = fault === "cli" ? "exit3" : prompt;
+        const r = await send(origin, "/v1/" + path, {
+          model,
+          stream,
+          ...(path === "responses"
+            ? { input: text }
+            : { messages: [{ role: "user", content: text }], max_tokens: 50 }),
+        });
+        const raw = await r.text();
+        assert.equal(r.status, stream && fault !== "cli" ? 200 : 500);
+        assert.match(raw, /error|response.failed/);
+        if (r.status === 200) assert.match(raw, /正常/);
+        assert.doesNotMatch(raw, markers);
+        assert.doesNotMatch(raw, /simulated cli failure/);
+      }
+    }
+    assert.equal(cloud.state.messages.length, fault.startsWith("cloud") ? 6 : 0);
+    assert.doesNotMatch(logs.join(" "), markers);
+  });
+}
+
+test("兼容边界：合法文本照发，非 JSON delta 也会进入正文", async (t) => {
+  const wire =
+    "event: agent.message.delta\ndata: " +
+    JSON.stringify({ delta: { text: prompt } }) +
+    "\n\nevent: agent.message.delta\ndata: " +
+    internal +
+    "{{{\n\nevent: session.status_idle\ndata: {}\n\n";
+  const { origin } = await fakeRoutes(t, undefined, wire);
+  const r = await send(origin, "/v1/responses", { model: "remote", input: "hi" });
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).output_text, prompt + internal + "{{{");
 });

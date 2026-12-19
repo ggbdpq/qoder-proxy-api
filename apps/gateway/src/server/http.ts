@@ -80,9 +80,7 @@ export async function readJsonBody(
     return body;
   } catch (error) {
     if (error instanceof HttpError) throw error;
-    throw new HttpError(400, "invalid JSON body", {
-      cause: error instanceof Error ? error.message : String(error),
-    });
+    throw new HttpError(400, "invalid JSON body");
   }
 }
 

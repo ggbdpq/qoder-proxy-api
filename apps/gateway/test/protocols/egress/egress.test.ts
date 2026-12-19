@@ -14,6 +14,8 @@ import { handleChatCompletions } from "../../../src/protocols/openai/chat.ts";
 import { handleResponses } from "../../../src/protocols/openai/responses.ts";
 import { handleAnthropicMessages } from "../../../src/protocols/anthropic/messages.ts";
 import { createFakeGateway } from "../../helpers/fakeGateway.ts";
+import { fakeRoutes, post, sse } from "../../helpers/http.ts";
+import { ProviderError } from "../../../src/core/errors.ts";
 
 type Handler = (args: ProtocolHandlerArgs) => Promise<void>;
 const MODEL = "Qwen3.7-Max";
@@ -61,20 +63,6 @@ async function call(handler: Handler, body: Record<string, unknown>, events?: Pr
     server.close();
     fake.close();
   }
-}
-
-function sse(text: string) {
-  return text
-    .split("\n\n")
-    .filter((block) => block.trim())
-    .map((block) => {
-      const data = block
-        .split("\n")
-        .filter((line) => line.startsWith("data: "))
-        .map((line) => line.slice(6))
-        .join("\n");
-      return data === "[DONE]" ? "[DONE]" : JSON.parse(data);
-    });
 }
 
 const chatBody = { messages: [{ role: "user", content: "weather?" }] };
@@ -333,4 +321,132 @@ test("多路工具参数可交错到达，各协议应完整还原且只结束�
       );
     }
   }
+});
+
+test("A 先结束，B 继续收参：按引用各闭合一次，错误不能结束残缺调用", async (t) => {
+  const { origin, gateway } = await fakeRoutes(t);
+  const events: ProviderEvent[] = [
+    { type: "text.delta", text: "前" },
+    { type: "tool.start", index: 3, id: "A", name: "first" },
+    { type: "tool.start", index: 8, id: "B", name: "second" },
+    { type: "tool.arguments.delta", index: 8, json: '{"b":' },
+    { type: "tool.arguments.delta", index: 3, json: '{"a":1}' },
+    { type: "text.delta", text: "中" },
+    { type: "tool.end", index: 3 },
+    { type: "thinking.delta", text: "想" },
+  ];
+  const provider = t.mock.method(gateway, "stream", async function* () {
+    yield* events;
+  });
+  const read = async (path: string) => {
+    const r = await post(origin, "/v1/" + path, {
+      ...(path === "responses" ? responsesBody : anthropicBody),
+      model: "fast",
+      stream: true,
+    });
+    assert.equal(r.status, 200);
+    return sse(await r.text());
+  };
+  events.push({
+    type: "error",
+    error: new ProviderError("PROVIDER_PROTOCOL_ERROR", "interrupted"),
+  });
+  const partial = await read("responses");
+  assert.equal(partial.at(-1).type, "response.failed");
+  assert.deepEqual(
+    partial.filter((f) => f.type === "response.output_item.done").map((f) => f.item.call_id),
+    ["A"],
+  );
+  assert.ok(
+    !partial.some(
+      (f) => f.type === "response.function_call_arguments.done" && f.item_id === "fc_B",
+    ),
+  );
+  const stopped = await read("messages");
+  assert.equal(stopped.at(-1).type, "error");
+  assert.deepEqual(
+    stopped.filter((f) => f.type === "content_block_stop").map((f) => f.index),
+    [0, 1],
+  );
+  const broken = await read("chat/completions");
+  assert.ok(broken.at(-2).error);
+  assert.equal(broken.at(-1), "[DONE]");
+  assert.ok(!broken.some((f) => f.choices?.[0].finish_reason));
+  events.pop();
+  events.push(
+    { type: "tool.arguments.delta", index: 8, json: "2}" },
+    { type: "tool.end", index: 8 },
+    { type: "message.end", stopReason: "tool_use" },
+  );
+
+  const chat = await read("chat/completions");
+  const responses = await read("responses");
+  const messages = await read("messages");
+  assert.equal(provider.mock.callCount(), 6);
+  const calls = chat.flatMap((f) => f.choices?.[0].delta.tool_calls ?? []);
+  assert.deepEqual(
+    calls.map((c) => c.index),
+    [0, 1, 1, 0, 1],
+  );
+  assert.equal(chat.at(-2).choices[0].finish_reason, "tool_calls");
+  assert.equal(chat.at(-1), "[DONE]");
+  assert.equal(responses.at(-2).type, "response.completed");
+  assert.equal(responses.at(-1), "[DONE]");
+  assert.equal(messages.at(-2).delta.stop_reason, "tool_use");
+  assert.equal(messages.at(-1).type, "message_stop");
+  for (const type of ["content_block_start", "content_block_stop"])
+    assert.deepEqual(
+      messages.filter((f) => f.type === type).map((f) => f.index),
+      [0, 1, 2, 3, 4],
+    );
+  for (const [i, id, name, args] of [
+    [0, "A", "first", { a: 1 }],
+    [1, "B", "second", { b: 2 }],
+  ] as const) {
+    const chunks = calls.filter((c) => c.index === i);
+    assert.deepEqual(
+      chunks.filter((c) => c.id).map((c) => [c.id, c.function.name]),
+      [[id, name]],
+    );
+    assert.deepEqual(JSON.parse(chunks.map((c) => c.function.arguments).join("")), args);
+    const block = messages.filter((f) => f.index === i + 1);
+    assert.deepEqual(block[0].content_block, { type: "tool_use", id, name, input: {} });
+    assert.deepEqual(
+      JSON.parse(
+        block
+          .slice(1, -1)
+          .map((f) => f.delta.partial_json)
+          .join(""),
+      ),
+      args,
+    );
+    const items = responses.filter((f) => f.output_index === i + 1);
+    assert.deepEqual(
+      items.filter((f) => f.item).map((f) => [f.type, f.item.call_id, f.item.name]),
+      [
+        ["response.output_item.added", id, name],
+        ["response.output_item.done", id, name],
+      ],
+    );
+    assert.ok(items.every((f) => (f.item?.id ?? f.item_id) === items[0].item.id));
+    const deltas = items.filter((f) => f.type === "response.function_call_arguments.delta");
+    assert.deepEqual(JSON.parse(deltas.map((f) => f.delta).join("")), args);
+    assert.deepEqual(
+      items
+        .filter((f) => f.type === "response.function_call_arguments.done")
+        .map((f) => JSON.parse(f.arguments)),
+      [args],
+    );
+    assert.deepEqual(JSON.parse(items.at(-1).item.arguments), args);
+  }
+  const texts = responses.filter((f) => f.type === "response.output_text.delta");
+  assert.deepEqual(
+    texts.map((f) => f.delta),
+    ["前", "中"],
+  );
+  assert.equal(new Set(texts.map((f) => f.item_id)).size, 2);
+  assert.deepEqual(
+    responses.filter((f) => f.type === "response.output_text.done").map((f) => f.item_id),
+    texts.map((f) => f.item_id),
+  );
 });
