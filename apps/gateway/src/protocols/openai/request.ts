@@ -2,35 +2,90 @@
 // v0.1 行为保留：image 部件降级为占位文本，无法扁平化的内容丢弃。
 import { HttpError } from "../../server/http.ts";
 import type { IncomingBody } from "../../server/http.ts";
-import type { CanonicalMessage, CanonicalRequest, CanonicalTool } from "../../core/request.ts";
+import type {
+  CanonicalMessage,
+  CanonicalRequest,
+  CanonicalTool,
+  CanonicalToolCall,
+} from "../../core/request.ts";
 
 // 动态 wire 载荷的统一窄化入口：对象 → Record，其余 → null。
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : null;
 }
 
+function functionCall(id: unknown, fn: Record<string, unknown> | null): CanonicalToolCall {
+  if (
+    typeof id !== "string" ||
+    !id.trim() ||
+    typeof fn?.name !== "string" ||
+    !fn.name.trim() ||
+    typeof fn.arguments !== "string"
+  ) {
+    throw new HttpError(400, "function call requires an id, name and argument string");
+  }
+  return { id, name: fn.name, arguments: fn.arguments };
+}
+
+function toolChoice(value: unknown, tools?: CanonicalTool[]): CanonicalRequest["toolChoice"] {
+  if (value == null || value === "none" || value === "auto") return value ?? undefined;
+  const choice = asRecord(value);
+  const name = asRecord(choice?.function)?.name ?? choice?.name;
+  if (
+    choice?.type === "function" &&
+    typeof name === "string" &&
+    tools?.some((t) => t.name === name)
+  )
+    return { name };
+  throw new HttpError(400, "tool_choice must be auto, none or a declared function");
+}
+
+function reasoningEffort(value: unknown): CanonicalRequest["reasoningEffort"] {
+  if (value == null || value === "none") return undefined;
+  if (value === "low" || value === "medium" || value === "high" || value === "max") return value;
+  throw new HttpError(400, "unsupported reasoning effort, use low, medium, high or max");
+}
+
 export function chatToCanonical(body: IncomingBody, model: string): CanonicalRequest {
+  if (body.n != null && body.n !== 1) throw new HttpError(400, "only n=1 is supported");
   const system: string[] = [];
   const messages: CanonicalMessage[] = [];
   for (const message of body.messages ?? []) {
     if (!message || typeof message !== "object") continue;
     const role = String(message.role || "user").toLowerCase();
     const text = flattenContent(message.content);
+    if (role === "assistant" && Array.isArray(message.tool_calls) && message.tool_calls.length) {
+      const toolCalls = message.tool_calls.map((value) => {
+        const call = asRecord(value);
+        return functionCall(call?.id, asRecord(call?.function));
+      });
+      messages.push({ role, content: text, toolCalls });
+      continue;
+    }
+    if (role === "tool") {
+      if (typeof message.tool_call_id !== "string" || !message.tool_call_id.trim())
+        throw new HttpError(400, "tool message requires tool_call_id");
+      messages.push({ role, content: text, toolCallId: message.tool_call_id });
+      continue;
+    }
     if (!text) continue;
     if (role === "system" || role === "developer") {
       system.push(text);
       continue;
     }
     messages.push({
-      role: role === "assistant" ? "assistant" : role === "tool" ? "tool" : "user",
+      role: role === "assistant" ? "assistant" : "user",
       content: text,
     });
   }
+  const tools = mapOpenAiTools(body.tools);
   return {
     model,
     system: system.length ? system.join("\n") : undefined,
     messages,
-    tools: mapOpenAiTools(body.tools),
+    tools,
+    toolChoice: toolChoice(body.tool_choice, tools),
+    reasoningEffort: reasoningEffort(body.reasoning_effort),
     maxTokens: (body.max_tokens as number | undefined) ?? undefined,
     temperature: (body.temperature as number | undefined) ?? undefined,
     metadata: { title: body.metadata?.title || body.title },
@@ -67,6 +122,23 @@ export function responsesToCanonical(body: IncomingBody, model: string): Canonic
         if (item.trim()) messages.push({ role: "user", content: item });
         continue;
       }
+      if (rec?.type === "function_call") {
+        const call = functionCall(rec.call_id, rec);
+        const last = messages.at(-1);
+        if (last?.toolCalls) last.toolCalls.push(call);
+        else messages.push({ role: "assistant", content: "", toolCalls: [call] });
+        continue;
+      }
+      if (rec?.type === "function_call_output") {
+        if (typeof rec.call_id !== "string" || !rec.call_id.trim())
+          throw new HttpError(400, "function_call_output requires call_id");
+        messages.push({
+          role: "tool",
+          content: flattenContent(rec.output),
+          toolCallId: rec.call_id,
+        });
+        continue;
+      }
       if (!rec?.role && !rec?.content && !rec?.text) continue;
       const role = String(rec.role || "user").toLowerCase();
       const text = flattenContent(rec.content || rec.text || rec);
@@ -85,6 +157,8 @@ export function responsesToCanonical(body: IncomingBody, model: string): Canonic
     system: system.length ? system.join("\n") : undefined,
     messages,
     tools: tools?.length ? tools : undefined,
+    toolChoice: toolChoice(body.tool_choice, tools),
+    reasoningEffort: reasoningEffort(asRecord(body.reasoning)?.effort),
     maxTokens: (body.max_output_tokens as number | undefined) ?? undefined,
     temperature: (body.temperature as number | undefined) ?? undefined,
     metadata: { title: body.metadata?.title || body.title },

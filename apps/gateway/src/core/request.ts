@@ -42,6 +42,8 @@ export interface CanonicalRequest {
   maxTokens?: number;
   temperature?: number;
   reasoningEffort?: "low" | "medium" | "high" | "max";
+  // 仅请求开启思考时不虚构强度档位。
+  thinkingRequested?: boolean;
   metadata?: Record<string, unknown>;
 }
 

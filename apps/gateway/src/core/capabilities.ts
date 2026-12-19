@@ -53,16 +53,20 @@ export function assertCapability(
   capabilities: ProviderCapabilities,
   request: CanonicalRequest,
 ): void {
-  if (request.tools?.length && capabilities.tools === "none") {
+  if (
+    capabilities.tools === "none" &&
+    (request.tools?.length ||
+      request.messages?.some((m) => m.role === "tool" || m.toolCalls?.length))
+  ) {
     throw new ProviderError(
       ERROR_CODES.UNSUPPORTED_CAPABILITY,
-      "provider does not support tools; drop the tools field or switch provider",
+      "provider does not support tools; remove tools and tool history or switch provider",
     );
   }
-  if (request.reasoningEffort && capabilities.thinking === "none") {
+  if ((request.reasoningEffort || request.thinkingRequested) && capabilities.thinking === "none") {
     throw new ProviderError(
       ERROR_CODES.UNSUPPORTED_CAPABILITY,
-      "provider does not support thinking; drop reasoningEffort or switch provider",
+      "provider does not support thinking; remove the reasoning or thinking option or switch provider",
     );
   }
   if (hasImagePart(request.messages) && capabilities.vision === "none") {

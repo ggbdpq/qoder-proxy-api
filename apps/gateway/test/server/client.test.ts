@@ -11,6 +11,116 @@ const responses = "/v1/responses";
 const messages = "/v1/messages";
 const question = { role: "user", content: "lookup" };
 
+const fn = { name: "lookup", arguments: '{"n":2}' };
+const call = { id: "c1", type: "function", function: fn };
+const result = { role: "tool", tool_call_id: "c1", content: "two" };
+for (const [path, body] of [
+  [
+    chat,
+    { messages: [question, { role: "assistant", content: null, tool_calls: [call] }, result] },
+  ],
+  [
+    responses,
+    {
+      input: [
+        question,
+        { type: "function_call", id: "item1", call_id: "c1", ...fn },
+        { type: "function_call_output", call_id: "c1", output: "two" },
+      ],
+    },
+  ],
+  [
+    messages,
+    {
+      max_tokens: 12,
+      messages: [
+        question,
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "c1", name: "lookup", input: { n: 2 } }],
+        },
+        {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "c1", content: [{ type: "text", text: "two" }] },
+          ],
+        },
+      ],
+    },
+  ],
+] as const) {
+  test("接入 工具回传 " + path, async (t) => {
+    const { origin, gw } = await fakeRoutes(t);
+    const res = await post(origin, path, { model: "fast", ...body });
+    assert.equal(res.status, 200);
+    assert.equal(gw.state.chatRequests.length, 1);
+    const { messages: history } = JSON.parse(decode(gw.state.chatRequests[0].body).toString());
+    assert.equal(history[0].contents[0].text, "lookup");
+    assert.deepEqual(history[1]?.tool_calls, [call]);
+    assert.equal(history[2]?.tool_call_id, "c1");
+    assert.equal(history[2]?.content, "two");
+    assert.equal(history.length, 3);
+    const unsupported = await post(origin, path, { model: "remote", ...body });
+    assert.equal(unsupported.status, 400);
+  });
+}
+
+test("接入 工具回传缺少关联 ID 时在发送前报错", async (t) => {
+  const { origin, gw } = await fakeRoutes(t);
+  for (const tool_call_id of [undefined, "", "  "]) {
+    const res = await post(origin, chat, {
+      model: "fast",
+      messages: [question, { role: "assistant", tool_calls: [call] }, { ...result, tool_call_id }],
+    });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error.message, /tool_call_id/);
+  }
+  assert.equal(gw.state.chatRequests.length, 0);
+});
+
+const spec = { name: "lookup", parameters: { type: "object" } };
+const chatTool = { type: "function", function: spec };
+test("接入 工具选择区分禁用、自动与指定名称", async (t) => {
+  const { origin, gw } = await fakeRoutes(t);
+  for (const [path, body, expected] of [
+    [chat, { messages: [question], tools: [chatTool] }, undefined],
+    [chat, { messages: [question], tools: [chatTool], tool_choice: "none" }, "none"],
+    [
+      responses,
+      {
+        input: "lookup",
+        tools: [{ type: "function", ...spec }],
+        tool_choice: { type: "function", name: "lookup" },
+      },
+      { name: "lookup" },
+    ],
+    [
+      messages,
+      {
+        messages: [question],
+        max_tokens: 30,
+        tools: [{ name: "lookup", input_schema: spec.parameters }],
+        tool_choice: { type: "auto" },
+      },
+      "auto",
+    ],
+  ] as const) {
+    const res = await post(origin, path, { model: "fast", ...body });
+    assert.equal(res.status, 200);
+    const sent = JSON.parse(decode(gw.state.chatRequests.at(-1)!.body).toString());
+    assert.equal(sent.tools[0].function.name, "lookup");
+    assert.deepEqual(sent.tool_choice, expected);
+  }
+  const unsupported = await post(origin, chat, {
+    model: "fast",
+    messages: [question],
+    tools: [chatTool],
+    tool_choice: "required",
+  });
+  assert.equal(unsupported.status, 400);
+  assert.equal(gw.state.chatRequests.length, 4);
+});
+
 test("接入 首次发送失败后同键重试，已有历史仍可复用", async (t) => {
   const { origin, agents, cloud, gw } = await fakeRoutes(t);
   const upstream = agents.client.fetch;
@@ -143,6 +253,33 @@ test("接入 显式路由空目标不能偷偷改为默认模型", async (t) => 
     assert.throws(() => server(target), /QODER_MODEL_ROUTES.*model/);
 });
 
+test("接入 无思考能力时必须在建会话前拒绝", async (t) => {
+  const { origin, cloud, gw } = await fakeRoutes(t);
+  const control = await post(origin, chat, { model: "remote", messages: [question] });
+  assert.equal(control.status, 200);
+  for (const [path, body] of [
+    [chat, { messages: [question], reasoning_effort: "high" }],
+    [responses, { input: "q", reasoning: { effort: "low" } }],
+    [
+      messages,
+      {
+        messages: [question],
+        max_tokens: 2048,
+        thinking: { type: "enabled", budget_tokens: 1024 },
+      },
+    ],
+  ] as const) {
+    for (const stream of [false, true]) {
+      const r = await post(origin, path, { model: "remote", ...body, stream });
+      assert.equal(r.status, 400, path);
+      assert.match((await r.json()).error.message, /thinking/);
+    }
+  }
+  assert.equal(cloud.state.sessions.length, 1);
+  assert.equal(cloud.state.messages.length, 1);
+  assert.equal(gw.state.chatRequests.length, 0);
+});
+
 test("接入 Cloud 嵌套诊断和内部工具内容不能混进回答", async (t) => {
   const marker = "synthetic-marker";
   const events = [
@@ -177,4 +314,27 @@ test("接入 Cloud 嵌套诊断和内部工具内容不能混进回答", async (
     assert.equal(text, "ok" + marker);
   }
   assert.equal(cloud.state.messages.length, 2);
+});
+
+test("接入 多候选不能合并为一条回答", async (t) => {
+  const { origin, gateway, gw } = await fakeRoutes(t);
+  const send = (n: number) => post(origin, chat, { model: "fast", messages: [question], n });
+  assert.equal((await send(1)).status, 200);
+  const rejected = await send(2);
+  assert.equal(rejected.status, 400);
+  assert.match((await rejected.json()).error.message, /n.*1/);
+  assert.equal(gw.state.chatRequests.length, 1);
+  const choices = ["left", "right"].map((content, index) => ({
+    index,
+    delta: { content },
+    finish_reason: "stop",
+  }));
+  for (const alternatives of [choices, [choices[1]]]) {
+    gateway.client.streamEvents = async function* () {
+      yield "data: " + JSON.stringify({ body: { choices: alternatives } });
+    };
+    const res = await send(1);
+    assert.equal(res.status, 500);
+    assert.doesNotMatch(await res.text(), /left|right/);
+  }
 });

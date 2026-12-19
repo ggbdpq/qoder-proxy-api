@@ -10,11 +10,16 @@ import type { CanonicalRequest } from "../core/request.ts";
 export interface IncomingBody {
   stream?: unknown;
   model?: unknown;
+  n?: unknown;
   messages?: Array<Record<string, unknown>>;
   input?: unknown;
   system?: unknown;
   instructions?: unknown;
   tools?: unknown;
+  tool_choice?: unknown;
+  reasoning_effort?: unknown;
+  reasoning?: unknown;
+  thinking?: unknown;
   max_tokens?: unknown;
   max_output_tokens?: unknown;
   temperature?: unknown;
