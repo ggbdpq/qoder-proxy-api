@@ -47,13 +47,30 @@ const FULL_TEXT_PATHS: string[][] = [
   ["event", "content", "text"],
 ];
 
+// 同一类内部事件也可能被包在 event_delta 或 content 数组中。
+function nonAnswer(type: unknown): boolean {
+  return (
+    typeof type === "string" &&
+    /^(user\.|session\.|(?:agent\.)?(?:thinking|reasoning|tool_use|tool_result|error|diagnostic)(?:[._]|$))/i.test(
+      type,
+    )
+  );
+}
+
 export function extractTextDelta(sseEvent: QoderSseEvent, state: TextDeltaState = {}): string {
   const eventName = String(getPath(sseEvent.json, ["type"]) || sseEvent.event || "").toLowerCase();
   const data = sseEvent?.json ?? sseEvent?.data;
   if (data == null || data === "[DONE]") return "";
 
-  if (/^(user\.|session\.|agent\.(thinking|tool_use))/.test(eventName)) return "";
-  const id = String(getPath(data, ["event_id"]) || getPath(data, ["id"]) || sseEvent.id || "");
+  if (nonAnswer(eventName) || nonAnswer(sseEvent.event)) return "";
+  // 快照中的消息 ID 与增量的 event_id 对齐，外层 SSE 游标可能每帧都变。
+  const id = String(
+    getPath(data, ["event_id"]) ||
+      getPath(data, ["message", "id"]) ||
+      getPath(data, ["id"]) ||
+      sseEvent.id ||
+      "",
+  );
   const prev = id ? state.messages?.get(id) : state.emitted;
   if (prev === null) return "";
   function emit(text: string) {
@@ -71,14 +88,14 @@ export function extractTextDelta(sseEvent: QoderSseEvent, state: TextDeltaState 
   const payload = data as JsonRecord;
 
   for (const path of DIRECT_DELTA_PATHS) {
-    const value = getPath(payload, path);
+    const value = getPath(payload, path, true);
     if (typeof value === "string" && value) return emit(value);
   }
 
   const contentDelta = extractFromContentArray(
-    getPath(payload, ["delta", "content"]) ||
-      getPath(payload, ["event", "delta", "content"]) ||
-      getPath(payload, ["message", "delta", "content"]),
+    getPath(payload, ["delta", "content"], true) ||
+      getPath(payload, ["event", "delta", "content"], true) ||
+      getPath(payload, ["message", "delta", "content"], true),
   );
   if (contentDelta) return emit(contentDelta);
 
@@ -135,12 +152,9 @@ export function extractQoderError(sseEvent: QoderSseEvent): string | null {
     return "Qoder session terminated";
   if (![eventName, type].some((t) => t === "error" || t === "session.error")) return null;
   if (getPath(data, ["error", "retry_status", "type"]) === "retrying") return null;
-  if (typeof data === "string") return data || "Qoder error";
-  const payload = data as JsonRecord | undefined;
-  return (getPath(payload, ["error", "message"]) ||
-    getPath(payload, ["message"]) ||
-    JSON.stringify(payload) ||
-    "Qoder error") as string;
+  // v0.1 显式 message 仍可见，不能把整个错误信封或原始诊断当作消息。
+  const message = getPath(data, ["error", "message"]) || getPath(data, ["message"]);
+  return typeof message === "string" && message ? message : "Qoder error";
 }
 
 // CanonicalRequest → Cloud prompt 文本。保持 v0.1 "Role: text" 扁平化语义。
@@ -187,14 +201,14 @@ function normalizeRole(role: unknown): string {
 
 function extractFullText(data: unknown): string {
   for (const path of FULL_TEXT_PATHS) {
-    const value = getPath(data, path);
+    const value = getPath(data, path, true);
     if (typeof value === "string" && value) return value;
   }
   return (
     extractFromContentArray(
       getPath(data, ["content"]) ||
-        getPath(data, ["message", "content"]) ||
-        getPath(data, ["event", "content"]),
+        getPath(data, ["message", "content"], true) ||
+        getPath(data, ["event", "content"], true),
     ) || ""
   );
 }
@@ -205,18 +219,19 @@ function extractFromContentArray(value: unknown): string {
   return parts
     .map((part) => {
       if (typeof part === "string") return part;
-      if (!isRecord(part)) return "";
-      return part.text || part.output_text || part.content || "";
+      if (!isRecord(part) || nonAnswer(part.type)) return "";
+      const text = part.text || part.output_text || part.content;
+      return typeof text === "string" ? text : "";
     })
     .filter(Boolean)
     .join("");
 }
 
 // 宽松逐级取值：任一层不是对象即返回 undefined（与连续可选链语义一致）。
-function getPath(obj: unknown, path: readonly string[]): unknown {
+function getPath(obj: unknown, path: readonly string[], answerOnly = false): unknown {
   let current: unknown = obj;
   for (const key of path) {
-    if (!isRecord(current)) return undefined;
+    if (!isRecord(current) || (answerOnly && nonAnswer(current.type))) return undefined;
     current = current[key];
   }
   return current;
@@ -226,13 +241,17 @@ function findStringByKey(value: unknown, keys: string[]): string {
   const stack = [value];
   while (stack.length) {
     const item = stack.pop();
-    if (!isRecord(item)) continue;
+    if (!isRecord(item) || nonAnswer(item.type)) continue;
     for (const key of keys) {
       const candidate = item[key];
       if (typeof candidate === "string" && candidate) return candidate;
     }
-    const children = Object.values(item);
-    for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+    const children = Object.keys(item);
+    for (let i = children.length - 1; i >= 0; i--) {
+      const key = children[i];
+      if (!/^(metadata|error|diagnostics?|debug|arguments|input)$/i.test(key))
+        stack.push(item[key]);
+    }
   }
   return "";
 }

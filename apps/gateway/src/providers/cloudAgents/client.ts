@@ -162,9 +162,16 @@ export class CloudAgentsClient {
     return output;
   }
 
-  async *turnDeltas(sessionId: string, prompt: string, signal?: AbortSignal, fresh = false) {
+  async *turnDeltas(
+    sessionId: string,
+    prompt: string,
+    signal?: AbortSignal,
+    fresh = false,
+    onSent?: () => void,
+  ) {
     const previous = fresh ? "" : await this.latestEventId(sessionId, signal);
     const sent = await this.sendUserMessage(sessionId, prompt, signal);
+    onSent?.();
     const cursor =
       Array.isArray(sent.data) && typeof sent.data[0]?.id === "string" && sent.data[0].id.trim()
         ? sent.data[0].id
@@ -174,7 +181,11 @@ export class CloudAgentsClient {
     for await (const event of this.streamEvents(sessionId, signal, cursor)) {
       if (event.data === "[DONE]") return;
       const error = extractQoderError(event);
-      if (error) throw new ProviderError(ERROR_CODES.PROVIDER_PROTOCOL_ERROR, error);
+      if (error)
+        throw new ProviderError(
+          ERROR_CODES.PROVIDER_PROTOCOL_ERROR,
+          error.includes(this.accessToken) ? "Qoder error" : error,
+        );
       if (isQoderRunningEvent(event)) {
         started = true;
         continue;
@@ -272,7 +283,9 @@ export class CloudAgentsClient {
 
     if (!response.ok) {
       await response.body?.cancel();
-      throw new Error(`Qoder HTTP ${response.status}`);
+      throw new ProviderError(ERROR_CODES.PROVIDER_UNAVAILABLE, `Qoder HTTP ${response.status}`, {
+        status: response.status,
+      });
     }
     return response;
   }

@@ -75,23 +75,43 @@ export class CloudAgentsProvider {
     // 同一会话的轮次共用事件流，必须等前一轮迭代结束再发消息。
     const previous = this.turns.get(key);
     const turn = Promise.withResolvers<void>();
-    if (key) this.turns.set(key, turn.promise);
+    if (key) {
+      // 排队者可以先取消，但它的后继仍需等待前一轮结束。
+      const tail = previous ? previous.then(() => turn.promise) : turn.promise;
+      this.turns.set(key, tail);
+      void tail.then(() => {
+        if (this.turns.get(key) === tail) this.turns.delete(key);
+      });
+    }
     try {
-      if (previous) await previous;
+      if (previous && !context.signal.aborted) {
+        const cancel = () => turn.resolve();
+        context.signal.addEventListener("abort", cancel, { once: true });
+        try {
+          await Promise.race([previous, turn.promise]);
+        } finally {
+          context.signal.removeEventListener("abort", cancel);
+        }
+      }
       if (context.signal?.aborted) throw toProviderError(context.signal.reason, context.signal);
       const cached = this.sessions.get(key);
       const sessionId =
         cached || (await this.createSessionGuarded(spec, request, sessionKey, context.signal));
-      if (key && !cached) this.sessions.set(key, sessionId);
+      // 空会话没有可供下轮续接的游标，首条消息被接受后才能复用。
+      let reusable = !!cached;
       try {
         yield { type: "message.start" };
-        yield* this.consumeTurn(sessionId, prompt, context.signal, !cached);
+        yield* this.consumeTurn(sessionId, prompt, context.signal, !cached, () => {
+          if (key && !cached) {
+            this.sessions.set(key, sessionId);
+            reusable = true;
+          }
+        });
       } finally {
-        if (!key && this.archiveEphemeralSessions) await this.client.archiveSession(sessionId);
+        if (!reusable && this.archiveEphemeralSessions) await this.client.archiveSession(sessionId);
       }
     } finally {
       turn.resolve();
-      if (this.turns.get(key) === turn.promise) this.turns.delete(key);
     }
   }
 
@@ -124,9 +144,16 @@ export class CloudAgentsProvider {
     prompt: string,
     signal?: AbortSignal,
     fresh = false,
+    onSent?: () => void,
   ): AsyncGenerator<ProviderEvent> {
     try {
-      for await (const { delta } of this.client.turnDeltas(sessionId, prompt, signal, fresh)) {
+      for await (const { delta } of this.client.turnDeltas(
+        sessionId,
+        prompt,
+        signal,
+        fresh,
+        onSent,
+      )) {
         yield { type: "text.delta", text: delta };
       }
       yield { type: "message.end", stopReason: "stop" };

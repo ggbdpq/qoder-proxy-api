@@ -12,6 +12,7 @@ import {
   SessionStore,
 } from "../src/providers/cloudAgents/client.ts";
 import { createSseParser, parseSseChunk } from "../src/sse.ts";
+import { fakeRoutes, post, sse } from "./helpers/http.ts";
 
 // 确定性 PRNG（mulberry32），保证属性测试可复现且零外部依赖
 function createRng(seed = 0x5eed1234) {
@@ -406,4 +407,85 @@ test("Cloud 消息交错时仅补各自未输出的后缀", () => {
       assert.equal(extractTextDelta(full, state), "");
     }
   }
+});
+
+test("HTTP SSE 整块、单字节和种子分块：多行 JSON、长参数和正文逐项等价", async (t) => {
+  const args = JSON.stringify({ q: "长🚀".repeat(1024) });
+  const data = [
+    '{"delta":\n{"text":"中文🚀"}}',
+    JSON.stringify({ type: "agent.tool_use", arguments: args }),
+    '{"delta":{"text":"结束"}}',
+    '{"type":"session.status_idle"}',
+  ];
+  const types = [
+    "agent.message.delta",
+    "agent.tool_use",
+    "agent.message.delta",
+    "session.status_idle",
+  ];
+  const expected = data.map((d, i) => ({
+    id: "e" + i,
+    event: types[i],
+    data: d,
+    json: JSON.parse(d),
+  }));
+  const wire = expected
+    .map((e) =>
+      [
+        "id: " + e.id,
+        "event: " + e.event,
+        ...e.data.split("\n").map((d) => "data: " + d),
+        "",
+        "",
+      ].join("\r\n"),
+    )
+    .join("");
+  const { origin, agents, cloud } = await fakeRoutes(t, undefined, wire);
+  const client = agents.client;
+  const fetchUpstream = client.fetch;
+  const source = client.streamEvents.bind(client);
+  const decoded: unknown[] = [];
+  client.streamEvents = async function* (...a) {
+    for await (const event of source(...a)) {
+      decoded.push(event);
+      yield event;
+    }
+  };
+  for (const mode of ["whole", "byte", "seed"]) {
+    const rng = createRng(817);
+    client.fetch = async (url, init) => {
+      const res = await fetchUpstream(url, init);
+      if (!String(url).includes("/events/stream")) return res;
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      assert.deepEqual(bytes, new TextEncoder().encode(wire));
+      let i = 0;
+      return new Response(
+        new ReadableStream({
+          pull(c) {
+            if (i >= bytes.length) return c.close();
+            const n =
+              mode === "whole" ? bytes.length : mode === "byte" ? 1 : 1 + Math.floor(rng() * 97);
+            c.enqueue(bytes.subarray(i, i + n));
+            i += n;
+          },
+        }),
+      );
+    };
+    decoded.length = 0;
+    const res = await post(origin, "/v1/messages", {
+      model: "remote",
+      messages: [{ role: "user", content: "hi" }],
+      stream: true,
+      max_tokens: 100,
+    });
+    assert.equal(res.status, 200);
+    const frames = sse(await res.text());
+    assert.deepEqual(decoded, expected, mode);
+    assert.deepEqual(
+      frames.filter((f) => f.type === "content_block_delta").map((f) => f.delta.text),
+      ["中文🚀", "结束"],
+    );
+    assert.equal(frames.at(-1).type, "message_stop");
+  }
+  assert.equal(cloud.state.messages.length, 3);
 });
