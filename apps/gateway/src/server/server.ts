@@ -59,9 +59,15 @@ export function createServer(config: AppConfig = loadConfig(), deps: ServerDeps 
 
   const registry = deps.providerRegistry || createProviderRegistry();
   if (!deps.providerRegistry) registry.register(cloudAgents);
-  const modelRoutes = deps.modelRoutes || parseModelRoutes(config);
+  const modelRoutes =
+    deps.modelRoutes ??
+    parseModelRoutes({
+      modelMap: config.modelMap,
+      routesJson: config.modelRoutes,
+    });
   // 显式路由未命中的模型名直通默认 provider（路由策略，非故障 fallback）。
   const defaultProviderId = deps.defaultProviderId || registry.ids()[0];
+  const listIssues = new Map<string, string>();
 
   return http.createServer(async (req, res) => {
     setCors(res);
@@ -86,7 +92,7 @@ export function createServer(config: AppConfig = loadConfig(), deps: ServerDeps 
 
       if (req.method === "GET" && (url.pathname === "/v1/models" || url.pathname === "/models")) {
         requireBearer(req, config.proxyApiKey);
-        writeJson(res, 200, await collectModels(registry));
+        writeJson(res, 200, await collectModels(registry, listIssues));
         return;
       }
 
@@ -129,7 +135,11 @@ export function createServer(config: AppConfig = loadConfig(), deps: ServerDeps 
         mapped.status,
         message || "internal server error",
         mapped.type,
-        error instanceof HttpError ? error.details : undefined,
+        error instanceof HttpError
+          ? error.details
+          : error instanceof ProviderError && error.code === ERROR_CODES.MODEL_NOT_FOUND
+            ? { hint: "Check the alias in QODER_MODEL_ROUTES and the target model in /v1/models." }
+            : undefined,
       );
     }
   });
@@ -149,16 +159,25 @@ const ROUTES: RouteEntry[] = [
 
 // /v1/models 来自统一 Model Registry：聚合全部 provider 的 listModels。
 // owned_by 固定品牌名，不暴露 provider 拓扑。
-async function collectModels(registry: ProviderRegistry) {
+async function collectModels(registry: ProviderRegistry, issues: Map<string, string>) {
   const created = Math.floor(Date.now() / 1000);
   const data: Array<{ id: string; object: string; created: number; owned_by: string }> = [];
   const lists = await Promise.all(
-    registry.ids().map((id) =>
-      registry
-        .get(id)!
-        .listModels()
-        .catch(() => []),
-    ),
+    registry.ids().map(async (id) => {
+      let models;
+      try {
+        models = await registry.get(id)!.listModels();
+      } catch {
+        // 保留其他目录，诊断不含上游错误原文。
+      }
+      const issue = !models ? "failed" : !models.length ? "empty" : undefined;
+      if (issues.get(id) !== issue) {
+        console.warn(`[models] ${id} listModels ${issue ?? "recovered"}`);
+        if (issue) issues.set(id, issue);
+        else issues.delete(id);
+      }
+      return models ?? [];
+    }),
   );
   for (const models of lists) {
     for (const model of models) {

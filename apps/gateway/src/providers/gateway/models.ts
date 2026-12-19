@@ -51,14 +51,14 @@ export function fallbackCatalog(): GatewayModel[] {
   return FALLBACK_CATALOG.map((model) => ({ ...model, enabled: true }));
 }
 
-// 目录缓存 + TTL；拉取失败时保留上一份并抛给调用方决定（provider 返回缓存）。
+// 只记录目录来源变化，不保留上游错误原文。
 export class ModelCatalog {
   fetchModels: () => Promise<GatewayModel[]>;
   ttlMs: number;
   cache: GatewayModel[] | null;
   fetchedAt: number;
   inFlight: Promise<GatewayModel[]> | null;
-  lastError?: unknown;
+  private issue?: string;
 
   constructor({
     fetchModels,
@@ -78,24 +78,32 @@ export class ModelCatalog {
   async get({ force = false } = {}): Promise<GatewayModel[]> {
     if (!force && this.cache && Date.now() - this.fetchedAt < this.ttlMs) return this.cache;
     if (!this.inFlight) {
-      this.inFlight = this.fetchModels()
-        .then((models) => {
-          if (models.length) {
-            this.cache = models;
-            this.fetchedAt = Date.now();
-          }
-          return this.cache ?? fallbackCatalog();
-        })
-        .catch((error) => {
-          // 保留上一份成功目录（可能为 null → 兜底表）。
-          this.lastError = error;
-          return this.cache ?? fallbackCatalog();
-        })
-        .finally(() => {
-          this.inFlight = null;
-        });
+      this.inFlight = this.refresh().finally(() => {
+        this.inFlight = null;
+      });
     }
     return this.inFlight;
+  }
+
+  private async refresh() {
+    let models: GatewayModel[] | undefined;
+    try {
+      models = await this.fetchModels();
+    } catch {
+      // 目录失败不触发推理改道。
+    }
+    if (models?.length) {
+      this.cache = models;
+      this.fetchedAt = Date.now();
+    }
+    const issue = models?.length
+      ? undefined
+      : `${models ? "empty" : "failed"}, using ${this.cache ? "cache" : "static catalog"}`;
+    if (issue !== this.issue) {
+      console.warn(`[models] gateway catalog ${issue ?? "recovered"}`);
+      this.issue = issue;
+    }
+    return this.cache ?? fallbackCatalog();
   }
 }
 

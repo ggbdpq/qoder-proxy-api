@@ -36,6 +36,7 @@ export interface FakeCloudServer extends http.Server {
 
 interface FakeCloudOptions {
   fixture?: string;
+  wire?: string;
   createSessionStatus?: number;
   holdStream?: boolean;
 }
@@ -43,10 +44,11 @@ interface FakeCloudOptions {
 // 最小 Qoder Cloud Agents API 假上游：只实现 qoder-client.js 会用到的端点。
 export function createFakeCloud({
   fixture = "deltas.sse",
+  wire,
   createSessionStatus = 200,
   holdStream = false,
 }: FakeCloudOptions = {}): FakeCloudServer {
-  const blocks = splitSseBlocks(loadCloudFixture(fixture));
+  const blocks = splitSseBlocks(wire ?? loadCloudFixture(fixture));
   const state: FakeCloudState = {
     sessions: [],
     messages: [],

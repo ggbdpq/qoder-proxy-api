@@ -46,12 +46,17 @@ export function parseModelRoutes({
       throw new Error("QODER_MODEL_ROUTES must be a JSON object keyed by model alias");
     }
     for (const [alias, raw] of Object.entries(parsed)) {
-      const providerId = String(asRecord(raw)?.provider || "").trim();
-      const model = String(asRecord(raw)?.model || alias).trim();
-      if (!providerId) {
+      const route = asRecord(raw);
+      const provider = route?.provider;
+      const model = route?.model === undefined ? alias : route.model;
+      if (!alias.trim()) throw new Error("QODER_MODEL_ROUTES requires a non-empty alias");
+      if (typeof provider !== "string" || !provider.trim()) {
         throw new Error(`QODER_MODEL_ROUTES["${alias}"] is missing "provider"`);
       }
-      routes.set(String(alias).trim(), { providerId, model });
+      if (typeof model !== "string" || !model.trim()) {
+        throw new Error(`QODER_MODEL_ROUTES["${alias}"].model must be a non-empty string`);
+      }
+      routes.set(alias.trim(), { providerId: provider.trim(), model: model.trim() });
     }
   }
   return routes;
