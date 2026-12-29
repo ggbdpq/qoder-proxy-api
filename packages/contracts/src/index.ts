@@ -39,7 +39,7 @@ export const RouteEvent = z.discriminatedUnion("type", [
     attempt: z.number(),
   }),
   z.strictObject({
-    type: z.literal("upstream.firstByte"),
+    type: z.literal(["upstream.firstByte", "upstream.firstText"]),
     ...base,
     member: MemberRef,
     ms: z.number(),
@@ -69,7 +69,7 @@ export const RouteEvent = z.discriminatedUnion("type", [
     reroutes: z.number(),
     errorCode: z.string().optional(),
     usage: z
-      .object({ inputTokens: z.number().optional(), outputTokens: z.number().optional() })
+      .strictObject({ inputTokens: z.number().optional(), outputTokens: z.number().optional() })
       .optional(),
   }),
 ]);

@@ -1,0 +1,7 @@
+import {mount} from "nsh";
+import {Console} from "./Console";
+const snapshots=SNAPSHOTS;
+mount(()=><Console node="" script="" client={publish=>({
+  send(line){const state=snapshots[JSON.parse(line).action];if(state)publish(state);},
+  end(){}
+})}/>);

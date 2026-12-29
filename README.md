@@ -14,6 +14,8 @@
 - 显式模型路由把别名映射到 `{ provider, model }`。未命中时直通默认 Provider，失败不换路。
 - 无凭证 demo 和离线测试覆盖本地 HTTP、协议转换与故障处理。实际服务兼容性另见验证矩阵。
 
+Windows 10 x64 可用 [NSH 控制台](docs/desktop/PHASE1.md) 追踪离线请求。默认使用 TS，托管演示可在空闲时[切换 Go](docs/desktop/PHASE2.md)。[测试记录](docs/desktop/PHASE3.md) 列出了证据范围与未完成验证项。
+
 ## Architecture
 
 ```text

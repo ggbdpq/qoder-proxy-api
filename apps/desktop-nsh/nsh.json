@@ -1,0 +1,11 @@
+{
+  "name": "QoderDesk",
+  "id": "dev.qpa.console",
+  "version": "0.1.0",
+  "build": 1,
+  "singleInstance": true,
+  "capabilities": {
+    "application": true,
+    "windows": { "kinds": ["normal"], "levels": ["normal"], "max": 1 }
+  }
+}

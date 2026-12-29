@@ -1,0 +1,72 @@
+import {open,test,expect} from "nsh/test";
+test("离线追踪、路由与详情",async()=>{
+  const app=await open("./App.tsx",{width:1120,height:740});
+  await app.clear("id:port");
+  await app.type("id:port","0");
+  await app.press("text:启动离线");
+  await app.waitFor("text:一键验证",{timeout:15000});
+  await app.screenshot("out/before.png");
+  await app.press("text:一键验证");
+  await app.waitFor("text:缺终帧",{timeout:15000});
+  await app.waitFor("text:已取消");
+  await app.press("text:暂停");
+  await app.waitFor("text:恢复");
+  await app.press("text:恢复");
+  await app.press("text:只看失败");
+  expect(app.texts().includes("已取消")).toBe(false);
+  await app.press("text:只看失败");
+  await app.screenshot("out/trace.png");
+  await app.press("text:缺终帧");
+  await app.waitFor("text:请求详情");
+  await app.screenshot("out/detail.png");
+  expect(app.texts().join(" ").includes("PRIVATE_CANARY")).toBe(false);
+  await app.press("text:返回列表");
+  await app.keyboard.press("mod+b");
+  await app.waitFor("text:展开");
+  await app.keyboard.press("mod+b");
+  await app.press("text:模型路由");
+  await app.waitFor("text:目录与别名");
+  await app.press("text:切换明暗主题");
+  await app.screenshot("out/routes.png");
+  // WINDOWS_ONLY
+  await app.press("text:请求追踪");
+  for(let n=0;n<4;n++){
+    await app.press("text:一键验证");
+    await app.waitFor("text:已验证六种响应，并演示流内失败、截断和取消",{timeout:15000});
+  }
+  await app.scroll("id:requests",650);
+  await app.press("text:只看失败");
+  await app.screenshot("out/filter.png");
+  await app.press("text:切到 Go");
+  await app.press("text:取消切换");
+  for (const message of [
+    "有请求尚未结束，请等待或由客户端取消后重试",
+    "目标预检失败，请检查程序和依赖",
+    "切换失败，已恢复原引擎和端口"
+  ]) {
+    await app.press("text:切到 Go");
+    await app.press("text:确认切换");
+    await app.waitFor("text:"+message,{timeout:15000});
+    await app.waitFor("text:TS · offline 模拟");
+  }
+  await app.screenshot("out/rollback.png");
+  for(let i=0;i<3;i++)for(const engine of ["Go","TS"]){
+    await app.press("text:切到 "+engine);
+    await app.press("text:确认切换");
+    await app.waitFor("text:"+engine.toUpperCase()+" · offline 模拟",{timeout:15000});
+  }
+  // WINDOWS_END
+  await app.press("text:停止");
+  await app.waitFor("text:启动离线");
+});
+test("窄窗导航、筛选与高字号",async()=>{
+  const app=await open("./App.tsx",{width:610,height:650,fontScale:1.15});
+  await app.waitFor("text:路由");
+  await app.press("text:路由");
+  await app.waitFor("text:当前连接没有路由元数据");
+  await app.press("text:请求");
+  await app.press("text:全部时间");
+  await app.waitFor("text:5 分钟");
+  await app.press("text:明暗");
+  await app.screenshot("out/narrow.png");
+});

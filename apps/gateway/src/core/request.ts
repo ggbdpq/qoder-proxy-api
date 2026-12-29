@@ -52,6 +52,7 @@ export interface ProviderContext {
   conversationId?: string;
   cwd?: string;
   signal: AbortSignal;
+  onFirstByte?: () => void;
 }
 
 export function createProviderContext({
@@ -59,6 +60,7 @@ export function createProviderContext({
   conversationId,
   cwd,
   signal,
+  onFirstByte,
 }: Partial<ProviderContext> = {}): ProviderContext {
   return {
     requestId:
@@ -66,5 +68,6 @@ export function createProviderContext({
     conversationId,
     cwd,
     signal: signal ?? new AbortController().signal,
+    onFirstByte,
   };
 }

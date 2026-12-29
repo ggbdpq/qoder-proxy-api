@@ -30,8 +30,12 @@ import {
   writeOpenAIError,
 } from "./http.ts";
 import type { IncomingBody, ProtocolHandlerArgs, ProtocolRun } from "./http.ts";
+import type { RouteEventBus } from "../routing/routeEvents.ts";
+import { traceRequest, type Trace } from "./trace.ts";
 
 export interface ServerDeps {
+  events?: RouteEventBus;
+  lifecycle?: { active: number; draining: boolean };
   qoderClient?: CloudAgentsClient;
   sessionStore?: SessionStore;
   cloudAgentsProvider?: CloudAgentsProvider;
@@ -84,6 +88,11 @@ export function createServer(config: AppConfig = loadConfig(), deps: ServerDeps 
       if (!res.writableEnded) controller.abort();
     });
 
+    let trace: Trace | undefined;
+    let failure: string | undefined;
+    const gate = deps.lifecycle;
+    if (gate?.draining) return writeOpenAIError(res, 503, "draining", "server_error");
+    if (gate) gate.active++;
     try {
       const url = parseUrl(req);
       if (req.method === "GET" && url.pathname === "/health") {
@@ -99,18 +108,26 @@ export function createServer(config: AppConfig = loadConfig(), deps: ServerDeps 
 
       const route = resolveRoute(req.method, url.pathname);
       if (route) {
+        if (deps.events) trace = traceRequest(deps.events, route.path);
         requireBearer(req, config.proxyApiKey);
         const body = await readJsonBody(req);
         // model 解析：显式路由优先，否则直通默认 provider 裁决。
         // 空/缺省 model 统一以 "default" 传递，由目标 Provider 决定默认模型。
         const requested = String(body.model || "").trim() || "default";
+        const explicit = modelRoutes.has(requested);
+        trace?.begin(explicit ? requested : "…");
         const resolved = await resolveModel(registry, modelRoutes, requested, {
           defaultProviderId,
         });
-        const run = createRunner(resolved.provider, {
-          conversationId: getSessionKey(req, body),
-          signal: controller.signal,
-        });
+        trace?.decide(resolved.route, explicit);
+        const run = createRunner(
+          resolved.provider,
+          {
+            conversationId: getSessionKey(req, body),
+            signal: controller.signal,
+          },
+          trace,
+        );
         // 显式路由命中时用路由后的目标 model；直通时 resolved.route.model 即原别名。
         await route.handle({ req, res, body, model: resolved.route.model, run });
         return;
@@ -124,6 +141,10 @@ export function createServer(config: AppConfig = loadConfig(), deps: ServerDeps 
       );
     } catch (error) {
       const mapped = mapError(error);
+      failure =
+        error instanceof ProviderError && Object.hasOwn(ERROR_CODES, error.code)
+          ? error.code
+          : "HTTP_" + mapped.status;
       if (res.writableEnded || res.destroyed) return;
       if (res.headersSent) {
         // 流已开始：结构化错误已无法送达，截断连接让客户端看到不完整流。
@@ -143,6 +164,12 @@ export function createServer(config: AppConfig = loadConfig(), deps: ServerDeps 
             ? { hint: "Check the alias in QODER_MODEL_ROUTES and the target model in /v1/models." }
             : undefined,
       );
+    } finally {
+      if ((trace || gate) && !res.writableFinished && !res.destroyed) {
+        await new Promise<void>((resolve) => res.once("close", resolve));
+      }
+      trace?.end(controller.signal.aborted || !res.writableFinished, failure);
+      if (gate) gate.active--;
     }
   });
 }
@@ -197,28 +224,36 @@ function resolveRoute(method: string | undefined, pathname: string): RouteEntry 
 function createRunner(
   provider: QoderProvider,
   { conversationId, signal }: { conversationId?: string; signal: AbortSignal },
+  trace?: Trace,
 ): ProtocolRun {
   const context = createProviderContext({
-    requestId: wireId("req"),
+    requestId: trace?.requestId ?? wireId("req"),
+    onFirstByte: trace?.onFirstByte,
     conversationId: conversationId || undefined,
     signal,
   });
   // 第一帧之前保留 HTTP 错误映射。之后将异常和意外 EOF 统一交给协议错误帧。
   async function* stream(request: CanonicalRequest): AsyncGenerator<ProviderEvent> {
     let started = false;
+    let missing = false;
     try {
+      trace?.attempt();
       for await (const event of provider.stream(request, context)) {
         if (event.type === "error") throw event.error;
+        trace?.event(event);
         started = true;
         yield event;
         if (event.type === "message.end") return;
       }
+      missing = true;
       throw new ProviderError(
         ERROR_CODES.PROVIDER_PROTOCOL_ERROR,
         "upstream ended without message.end",
       );
     } catch (error) {
-      const failure = clientError(toProviderError(error, signal), request);
+      const cause = toProviderError(error, signal);
+      if (!signal.aborted) trace?.fail(cause, missing);
+      const failure = clientError(cause, request);
       if (!started) throw failure;
       yield { type: "error", error: failure };
     }

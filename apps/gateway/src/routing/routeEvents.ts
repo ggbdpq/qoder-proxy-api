@@ -1,6 +1,6 @@
 // 路由事件：网关"正在做的决定"。控制台路由页、用量统计、日志都只消费这一种语言。
 // 事件里只放路由元数据：不放 prompt、回复正文、工具参数、Key、上游原始错误正文。
-// 契约见 02-接口契约 §2；实现（环形缓冲 + 订阅）由 WP6 提供。
+// 消费方使用实例标识和 seq 续读。慢订阅者各自推进游标，不单独排队。
 
 export type MemberRef = { providerId: string; model: string };
 export type CandidateState = "ready" | "resting" | "skipped";
@@ -24,6 +24,7 @@ export type RouteEvent =
     }
   | { type: "upstream.attempt"; requestId: string; at: number; member: MemberRef; attempt: number }
   | { type: "upstream.firstByte"; requestId: string; at: number; member: MemberRef; ms: number }
+  | { type: "upstream.firstText"; requestId: string; at: number; member: MemberRef; ms: number }
   | {
       type: "upstream.failed";
       requestId: string;
@@ -62,4 +63,59 @@ export interface RouteEventBus {
   emit(event: RouteEvent): void;
   since(seq: number): SequencedRouteEvent[];
   subscribe(listener: RouteEventListener): () => void;
+}
+
+export function createRouteEventBus(capacity = 2048) {
+  if (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > 65536)
+    throw RangeError("capacity");
+  const ring: SequencedRouteEvent[] = [];
+  const subscribers = new Set<() => void>();
+  let seq = 0;
+  const counts = { active: 0, ok: 0, error: 0, cancelled: 0 };
+  function since(after: number) {
+    const events = [];
+    for (let n = Math.max(after, seq - capacity); n < seq; n++)
+      events.push(structuredClone(ring[n % capacity]));
+    return events;
+  }
+  return {
+    emit(event: RouteEvent) {
+      if (event.type === "request.start") counts.active++;
+      if (event.type === "request.end") {
+        counts.active--;
+        counts[event.outcome]++;
+      }
+      ring[seq % capacity] = { ...event, seq: seq + 1 };
+      seq++;
+      for (const notify of subscribers) notify();
+    },
+    since,
+    snapshot(after: number) {
+      return { seq, gap: after < seq - capacity, counts: { ...counts }, events: since(after) };
+    },
+    subscribe(listener: RouteEventListener) {
+      let cursor = seq;
+      let pending = false;
+      function notify() {
+        if (pending) return;
+        pending = true;
+        setImmediate(async () => {
+          while (subscribers.has(notify) && cursor < seq) {
+            cursor = Math.max(cursor, seq - capacity);
+            const event = structuredClone(ring[cursor++ % capacity]);
+            try {
+              await listener(event);
+            } catch {
+              /* 订阅异常不影响请求 */
+            }
+          }
+          pending = false;
+        });
+      }
+      subscribers.add(notify);
+      return () => {
+        subscribers.delete(notify);
+      };
+    },
+  };
 }
