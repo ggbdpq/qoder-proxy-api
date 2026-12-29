@@ -82,6 +82,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	fail := func(f *core.Failure) {
 		outcome = "error"
+		if !o.Stream || !o.Started {
+			tr.httpStatus = f.Status
+		}
 		if code == "" {
 			code = f.Code
 		}
@@ -112,6 +115,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		alias = "default"
 	}
 	_, explicit := s.Router.Routes[alias]
+	tr.stream = b["stream"] == true
 	if explicit {
 		tr.begin(safe(alias))
 	} else {
@@ -154,6 +158,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
 		return o.Emit(e)
 	})
+	if o.Ended || (o.Stream && o.Started) {
+		tr.httpStatus = http.StatusOK
+	}
 	if ctx.Err() != nil || o.Ended {
 		if err != nil {
 			outcome, code = "cancelled", "PROVIDER_ABORTED"

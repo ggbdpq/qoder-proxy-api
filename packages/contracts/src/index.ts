@@ -19,6 +19,7 @@ export const RouteEvent = z.discriminatedUnion("type", [
     alias: z.string(),
     groupId: z.string().nullable(),
     protocol: z.string(),
+    stream: z.boolean().optional(),
   }),
   z.strictObject({
     type: z.literal("route.decision"),
@@ -68,6 +69,8 @@ export const RouteEvent = z.discriminatedUnion("type", [
     ms: z.number(),
     reroutes: z.number(),
     errorCode: z.string().optional(),
+    httpStatus: z.number().int().min(100).max(599).optional(),
+    stopReason: z.enum(["stop", "length", "tool_use", "cancelled"]).optional(),
     usage: z
       .strictObject({ inputTokens: z.number().optional(), outputTokens: z.number().optional() })
       .optional(),

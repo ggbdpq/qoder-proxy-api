@@ -115,7 +115,7 @@ export function createServer(config: AppConfig = loadConfig(), deps: ServerDeps 
         // 空/缺省 model 统一以 "default" 传递，由目标 Provider 决定默认模型。
         const requested = String(body.model || "").trim() || "default";
         const explicit = modelRoutes.has(requested);
-        trace?.begin(explicit ? requested : "…");
+        trace?.begin(explicit ? requested : "…", body.stream === true);
         const resolved = await resolveModel(registry, modelRoutes, requested, {
           defaultProviderId,
         });
@@ -168,7 +168,11 @@ export function createServer(config: AppConfig = loadConfig(), deps: ServerDeps 
       if ((trace || gate) && !res.writableFinished && !res.destroyed) {
         await new Promise<void>((resolve) => res.once("close", resolve));
       }
-      trace?.end(controller.signal.aborted || !res.writableFinished, failure);
+      trace?.end(
+        controller.signal.aborted || !res.writableFinished,
+        failure,
+        res.headersSent ? res.statusCode : undefined,
+      );
       if (gate) gate.active--;
     }
   });

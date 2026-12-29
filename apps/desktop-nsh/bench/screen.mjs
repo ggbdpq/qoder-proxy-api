@@ -3,7 +3,7 @@ import { createInterface } from "node:readline";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { project } from "../console.mjs";
-import { routes } from "../offline.mjs";
+import { aliases } from "../host.mjs";
 
 // NSH 启动此控制器。负载机和模拟上游在独立子进程内，不计入窗口和网关的资源。
 export function display(dir, pwsh) {
@@ -33,7 +33,8 @@ export function display(dir, pwsh) {
       models,
       counts: page.counts,
       gap,
-      routes,
+      routes: aliases,
+      defaultProvider: "offline",
       rows: project(events).slice(0, 200),
       notice: "正在测量本机离线负载",
     });

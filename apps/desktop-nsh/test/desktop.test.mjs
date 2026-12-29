@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as wait } from "node:timers/promises";
 import { RouteEvent } from "../../../packages/contracts/src/index.ts";
-import { fakeUpstream, request, paths, validate } from "../offline.mjs";
+import { fakeUpstream, payload, request, paths, validate } from "../offline.mjs";
 import { launch, attach } from "../host.mjs";
 
 const sentinel = "PRIVATE_CANARY";
@@ -50,8 +50,14 @@ export async function exercise(t, engine, observe = true) {
         const success = ["demo", "tools", "length"].includes(model);
         const e = await events(success ? "ok" : "error");
         if (observe) {
+          assert.equal(e[0].stream, stream);
+          assert.equal(e.at(-1).httpStatus, result.status);
           if (model === "cut") assert.equal(e.at(-1).errorCode, "MISSING_END");
           if (success) {
+            assert.equal(
+              e.at(-1).stopReason,
+              model === "tools" ? "tool_use" : model === "length" ? "length" : "stop",
+            );
             assert.deepEqual(
               e.map((r) => r.type),
               [
@@ -68,12 +74,26 @@ export async function exercise(t, engine, observe = true) {
         }
       }
     }
-  const r = await request(child.port, paths[0], true, "slow", sentinel);
-  assert.equal((await child.stop()).busy, true);
-  await r.body.cancel();
-  await events("cancelled");
-  for (let n = 0; n < 100 && fake.active; n++) await wait(10);
-  assert.equal(fake.active, 0);
+  for (const path of paths)
+    for (const stream of [true, false]) {
+      const before = fake.calls;
+      const controller = new AbortController();
+      const pending = fetch("http://127.0.0.1:" + child.port + path, {
+        method: "POST",
+        headers: { "x-api-key": sentinel },
+        body: JSON.stringify(payload(path, stream, "slow")),
+        signal: controller.signal,
+      }).then((r) => r.text());
+      for (let n = 0; n < 100 && !fake.active; n++) await wait(10);
+      assert.equal(fake.active, 1);
+      assert.equal((await child.stop()).busy, true);
+      controller.abort();
+      await assert.rejects(pending, { name: "AbortError" });
+      await events("cancelled");
+      for (let n = 0; n < 100 && fake.active; n++) await wait(10);
+      assert.equal(fake.active, 0);
+      assert.equal(fake.calls, before + 1);
+    }
   await child.close();
   await child.close();
   return results;

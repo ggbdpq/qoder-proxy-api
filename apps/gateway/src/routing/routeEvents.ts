@@ -14,6 +14,7 @@ export type RouteEvent =
       alias: string;
       groupId: string | null;
       protocol: string;
+      stream?: boolean;
     }
   | {
       type: "route.decision";
@@ -52,6 +53,8 @@ export type RouteEvent =
       ms: number;
       reroutes: number;
       errorCode?: string;
+      httpStatus?: number;
+      stopReason?: "stop" | "length" | "tool_use" | "cancelled";
       usage?: { inputTokens?: number; outputTokens?: number };
     };
 

@@ -6,7 +6,7 @@ import { routes } from "./offline.mjs";
 
 export const goExe = join(import.meta.dirname, "gateway-go.exe");
 const ts = join(import.meta.dirname, "../gateway/scripts/desktop.ts");
-const aliases = Object.fromEntries(
+export const aliases = Object.fromEntries(
   Object.entries(routes).map(([key, model]) => [key, { provider: "offline", model }]),
 );
 const origin = (port) => "http://127.0.0.1:" + port;

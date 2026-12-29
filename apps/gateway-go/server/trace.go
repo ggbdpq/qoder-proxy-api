@@ -5,6 +5,7 @@ import (
 	"qpa/core"
 	"qpa/routing"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 )
@@ -40,6 +41,9 @@ type trace struct {
 	start         time.Time
 	member        *routing.Member
 	started, text bool
+	stream        bool
+	stopReason    string
+	httpStatus    int
 }
 
 func (t *trace) ms() int64 { return time.Since(t.start).Milliseconds() }
@@ -82,7 +86,11 @@ func (t *trace) begin(alias string) {
 		return
 	}
 	t.started = true
-	t.add("request.start", M{"agent": "", "alias": alias, "groupId": nil, "protocol": t.path})
+	e := M{"agent": "", "alias": alias, "groupId": nil, "protocol": t.path}
+	if alias != "" {
+		e["stream"] = t.stream
+	}
+	t.add("request.start", e)
 }
 func (t *trace) decide(m routing.Member, explicit bool) {
 	reason := "alias"
@@ -96,10 +104,16 @@ func (t *trace) decide(m routing.Member, explicit bool) {
 	t.add("route.decision", M{"strategy": "direct", "candidates": candidates})
 }
 func (t *trace) event(e core.Event) {
+	if e.Type == "message.end" {
+		switch e.StopReason {
+		case "stop", "length", "tool_use", "cancelled":
+			t.stopReason = e.StopReason
+		}
+	}
 	if e.Type == "firstByte" {
 		t.add("upstream.firstByte", M{"ms": t.ms()})
 	}
-	if !t.text && e.Type == "text.delta" && e.Text != "" {
+	if !t.text && e.Type == "text.delta" && strings.TrimSpace(e.Text) != "" {
 		t.text = true
 		t.add("upstream.firstText", M{"ms": t.ms()})
 	}
@@ -107,6 +121,12 @@ func (t *trace) event(e core.Event) {
 func (t *trace) end(outcome, code string, in, out *int) {
 	t.begin("")
 	e := M{"outcome": outcome, "member": t.member, "ms": t.ms(), "reroutes": 0}
+	if t.stopReason != "" {
+		e["stopReason"] = t.stopReason
+	}
+	if t.httpStatus != 0 {
+		e["httpStatus"] = t.httpStatus
+	}
 	if code != "" {
 		e["errorCode"] = code
 	}

@@ -1,72 +1,137 @@
 import {open,test,expect} from "nsh/test";
-test("离线追踪、路由与详情",async()=>{
-  const app=await open("./App.tsx",{width:1120,height:740});
+test("离线追踪、路由、用量与详情",async()=>{
+  const app=await open("./App.tsx",{width:1102,height:812});
+  await app.press("text:管理服务");
   await app.clear("id:port");
   await app.type("id:port","0");
   await app.press("text:启动离线");
   await app.waitFor("text:一键验证",{timeout:15000});
   await app.screenshot("out/before.png");
   await app.press("text:一键验证");
-  await app.waitFor("text:缺终帧",{timeout:15000});
+  await app.waitFor("text:已验证六种响应，并演示流内失败、截断和取消",{timeout:15000});
+  await app.press("label:关闭");
   await app.waitFor("text:已取消");
+  await app.waitFor("text:9 条");
   await app.press("text:暂停");
-  await app.waitFor("text:恢复");
-  await app.press("text:恢复");
-  await app.press("text:只看失败");
+  await app.waitFor("text:跟随");
+  await app.press("text:跟随");
+  await app.press("text:全部状态");
+  await app.press("text:失败 >> nth=2");
+  await app.waitFor("text:2 条");
+  await app.press("text:全部协议");
+  await app.press("text:Messages");
+  await app.waitFor("text:没有匹配的请求");
+  await app.press("text:清除筛选");
+  await app.keyboard.press("mod+k");
+  await app.type("id:search","cut");
+  await app.waitFor("text:1 条");
   expect(app.texts().includes("已取消")).toBe(false);
-  await app.press("text:只看失败");
+  expect(app.texts().includes("9")).toBe(true);
+  await app.clear("id:search");
   await app.screenshot("out/trace.png");
-  await app.press("text:缺终帧");
+  await app.press("id:row1");
   await app.waitFor("text:请求详情");
+  await app.waitFor("text:MISSING_END");
   await app.screenshot("out/detail.png");
   expect(app.texts().join(" ").includes("PRIVATE_CANARY")).toBe(false);
-  await app.press("text:返回列表");
+  await app.press("label:返回列表");
   await app.keyboard.press("mod+b");
-  await app.waitFor("text:展开");
+  await app.waitFor("label:展开侧栏");
   await app.keyboard.press("mod+b");
-  await app.press("text:模型路由");
-  await app.waitFor("text:目录与别名");
-  await app.press("text:切换明暗主题");
+  await app.press("label:模型路由");
+  await app.waitFor("text:路由预览");
+  await app.press("text:预览路由");
+  await app.waitFor("text:显式映射 · demo → offline / echo");
+  await app.clear("id:alias");
+  await app.type("id:alias","unlisted");
+  await app.press("text:预览路由");
+  await app.waitFor("text:默认路由 · unlisted → offline / unlisted，由上游判断是否支持");
+  await app.press("label:切换明暗主题");
   await app.screenshot("out/routes.png");
+  await app.press("label:用量分析");
+  await app.waitFor("text:输入 42");
+  await app.waitFor("text:输出 18");
+  await app.press("label:请求追踪");
+  for (const k of [1,2,3,0]) await app.press("id:metric"+k);
+  await app.press("text:15 分钟");
+  await app.press("text:30 分钟");
+  await app.press("text:1 小时");
   // WINDOWS_ONLY
-  await app.press("text:请求追踪");
-  for(let n=0;n<4;n++){
+  await app.hover("id:plot");
+  await app.screenshot("out/hover.png");
+  await app.press("text:暂停");
+  await app.press("text:发送测试");
+  await app.screenshot("out/send.png");
+  await app.press("text:发送本地测试");
+  await app.waitFor("id:metric0 >> text:10");
+  await app.waitFor("text:9 条 · 已暂停");
+  await app.press("text:跟随");
+  await app.waitFor("text:10 条");
+  await app.press("text:导出");
+  await app.waitUntil(()=>app.texts().some(x=>x.startsWith("已导出至 ")));
+  await app.press("label:关闭");
+  // WINDOWS_END
+  await app.press("label:网关管理");
+  // WINDOWS_ONLY
+  for(let n=0;n<3;n++){
     await app.press("text:一键验证");
     await app.waitFor("text:已验证六种响应，并演示流内失败、截断和取消",{timeout:15000});
   }
-  await app.scroll("id:requests",650);
-  await app.press("text:只看失败");
+  await app.press("label:关闭");
+  await app.waitFor("text:37 条");
+  await app.scroll("id:requests",690);
+  await app.press("text:下一页");
+  await app.waitFor("text:第 2 / 3 页");
   await app.screenshot("out/filter.png");
-  await app.press("text:切到 Go");
+  await app.press("label:网关管理");
+  await app.press("label:切到 Go");
   await app.press("text:取消切换");
   for (const message of [
     "有请求尚未结束，请等待或由客户端取消后重试",
     "目标预检失败，请检查程序和依赖",
     "切换失败，已恢复原引擎和端口"
   ]) {
-    await app.press("text:切到 Go");
+    await app.waitUntil(()=>app.enabled("label:切到 Go"),{timeout:15000});
+    await app.press("label:切到 Go");
     await app.press("text:确认切换");
     await app.waitFor("text:"+message,{timeout:15000});
-    await app.waitFor("text:TS · offline 模拟");
+    await app.waitFor("text:TypeScript");
   }
   await app.screenshot("out/rollback.png");
   for(let i=0;i<3;i++)for(const engine of ["Go","TS"]){
-    await app.press("text:切到 "+engine);
+    await app.press("label:切到 "+engine);
     await app.press("text:确认切换");
-    await app.waitFor("text:"+engine.toUpperCase()+" · offline 模拟",{timeout:15000});
+    await app.waitFor("label:切到 "+(engine==="Go"?"TS":"Go"),{timeout:15000});
   }
+  await app.press("label:关闭");
+  await app.press("label:offline");
+  await app.waitFor("text:offline");
+  await app.press("label:网关管理");
+  await app.press("label:切到 Go");
+  await app.press("text:确认切换");
+  await app.waitFor("label:切到 TS",{timeout:15000});
+  await app.press("label:关闭");
+  expect(app.texts().includes("流量概览")).toBe(false);
+  await app.press("label:网关管理");
+  await app.press("label:切到 TS");
+  await app.press("text:确认切换");
+  await app.waitFor("label:切到 Go",{timeout:15000});
+  await app.press("label:关闭");
+  expect(app.texts().includes("流量概览")).toBe(false);
+  await app.press("label:网关管理");
   // WINDOWS_END
-  await app.press("text:停止");
+  await app.press("text:停止服务");
   await app.waitFor("text:启动离线");
-});
+},120000);
 test("窄窗导航、筛选与高字号",async()=>{
   const app=await open("./App.tsx",{width:610,height:650,fontScale:1.15});
-  await app.waitFor("text:路由");
-  await app.press("text:路由");
+  expect(app.shows("text:Tokens")).toBe(false);
+  await app.press("label:展开侧栏");
+  await app.press("label:模型路由");
   await app.waitFor("text:当前连接没有路由元数据");
-  await app.press("text:请求");
-  await app.press("text:全部时间");
-  await app.waitFor("text:5 分钟");
-  await app.press("text:明暗");
+  await app.press("label:展开侧栏");
+  await app.press("label:请求追踪");
+  await app.press("text:15 分钟");
+  await app.press("label:切换明暗主题");
   await app.screenshot("out/narrow.png");
 });

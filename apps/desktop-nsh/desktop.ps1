@@ -36,7 +36,7 @@ try {
   $buildName="build-$([guid]::NewGuid())"
   $stage=(New-Item -ItemType Directory -Path ".nsh/$buildName").FullName
   $manifest=Get-Content -LiteralPath nsh.json -Raw -Encoding utf8 | ConvertFrom-Json
-  Copy-Item -LiteralPath Console.tsx -Destination $stage
+  Copy-Item -LiteralPath Console.tsx,metrics.ts,Visual.tsx -Destination $stage
   if($Mode -eq 'package'){
     # Windows 更新 PE 资源时临时文件须与产物同盘。保留 rustup 的 rustc 入口供链接器定位。
     $env:TEMP=$stage

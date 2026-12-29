@@ -5,25 +5,34 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { attach, launch, goExe } from "./host.mjs";
-import { fakeUpstream, routes, verify } from "./offline.mjs";
+import { aliases, attach, launch, goExe } from "./host.mjs";
+import { fakeUpstream, paths, request, validate, verify } from "./offline.mjs";
 
 export function project(events) {
   const byId = new Map();
+  let seq = 0;
   for (const e of events) {
-    if (e.type === "request.start")
+    if (e.seq != null && e.seq <= seq) continue;
+    seq = e.seq ?? seq;
+    if (e.type === "request.start" && !byId.has(e.requestId))
       byId.set(e.requestId, {
         id: e.requestId,
         at: e.at,
         protocol: e.protocol.split("/").pop(),
         alias: e.alias,
+        stream: e.stream,
         steps: [],
         state: "active",
       });
     const row = byId.get(e.requestId);
-    if (!row) continue;
+    if (!row || row.state !== "active") continue;
     row.steps.push({ type: e.type, ms: e.ms ?? e.at - row.at, code: e.code });
-    if (e.type === "route.decision") row.model = e.candidates[0].model;
+    if (e.type === "route.decision") {
+      const target = e.candidates[0];
+      row.model = target?.model;
+      row.provider = target?.providerId;
+      row.route = target?.reason;
+    }
     if (e.type === "upstream.firstByte") row.firstByte = e.ms;
     if (e.type === "upstream.firstText") row.firstText = e.ms;
     if (e.type === "request.end")
@@ -31,6 +40,8 @@ export function project(events) {
         state: e.outcome,
         ms: e.ms,
         code: e.errorCode,
+        stopReason: e.stopReason,
+        httpStatus: e.httpStatus,
         input: e.usage?.inputTokens,
         output: e.usage?.outputTokens,
       });
@@ -65,15 +76,32 @@ export async function control(startEngine = launch) {
   async function read() {
     if (!current) return;
     const page = await current.read(seq);
-    if (page.gap) {
+    if (page.gap || page.events[0]?.seq > seq + 1) {
       events = [];
       gap = true;
     }
-    events = events.concat(page.events).slice(-2048);
-    seq = page.seq;
+    const fresh = page.events.filter((e) => e.seq > seq);
+    if (fresh.length) {
+      events.push(...fresh);
+      if (events.length > 2048) {
+        gap ||= events[events.length - 2049].at > Date.now() - 3600000;
+        events = events.slice(-2048);
+      }
+    }
+    seq = Math.max(seq, page.seq);
     return page.counts;
   }
-  async function act({ action, port = 0, engine = "ts" }) {
+  async function act({
+    action,
+    port = 0,
+    engine = "ts",
+    protocol,
+    model,
+    stream,
+    ids,
+    instance,
+    through,
+  }) {
     if (action !== "read") notice = "";
     try {
       if (action === "start" && !current) {
@@ -114,15 +142,51 @@ export async function control(startEngine = launch) {
         await verify(current.port);
         notice = "已验证六种响应，并演示流内失败、截断和取消";
       }
+      if (action === "test" && current) {
+        const path = paths[protocol];
+        if (
+          !Number.isInteger(protocol) ||
+          !path ||
+          typeof stream !== "boolean" ||
+          !["demo", "early", "fail", "cut", "slow"].includes(model) ||
+          (model === "slow" && !stream)
+        )
+          throw Error("test");
+        const result = await request(current.port, path, stream, model);
+        if (model === "slow") await result.body.cancel();
+        else validate(result, path, stream, model);
+        notice = "本地测试已发送，请查看请求日志";
+      }
       if (action === "stop" || action === "quit") {
         if ((await stop()) && action === "quit") return { quit: true };
       }
       if (action === "export" && current) {
         await read();
+        const selected = ids && new Set(ids);
+        const filtered = selected
+          ? events.filter((e) => selected.has(e.requestId) && e.seq <= through)
+          : events;
+        if (
+          selected &&
+          (instance !== current.instance ||
+            !selected.size ||
+            filtered.filter((e) => e.type === "request.start").length !== selected.size)
+        )
+          throw Error("expired");
         const file = join(tmpdir(), "qpa-" + randomUUID() + ".json");
         await writeFile(
           file,
-          JSON.stringify({ instance: current.instance, gap, events }, null, 2),
+          JSON.stringify(
+            {
+              demo: true,
+              engine: current.engine,
+              instance: current.instance,
+              gap,
+              events: filtered,
+            },
+            null,
+            2,
+          ),
           { flag: "wx" },
         );
         notice = "已导出至 " + file;
@@ -135,7 +199,9 @@ export async function control(startEngine = launch) {
             ? "启动失败，请检查端口占用与程序路径"
             : action === "attach"
               ? "探活失败，请检查回环端口"
-              : "操作失败，请检查服务状态";
+              : action === "export"
+                ? "导出失败，请恢复跟随并检查临时目录"
+                : "操作失败，请检查服务状态";
     }
     let counts;
     try {
@@ -148,17 +214,21 @@ export async function control(startEngine = launch) {
     }
     const rows = project(events);
     return {
+      observedAt: Date.now(),
       engine: current?.engine,
       port: current?.port ?? remote?.port,
       instance: current?.instance,
-      models: (current ?? remote)?.models,
+      models: current?.models,
+      modelCount: remote?.models?.length,
       attached: !!remote,
       counts,
-      rows: rows.slice(0, 200),
+      rows,
+      seq,
       gap,
       notice,
       go: existsSync(goExe),
-      routes: current ? routes : {},
+      routes: current ? aliases : {},
+      defaultProvider: current ? "offline" : undefined,
     };
   }
   return {

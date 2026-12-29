@@ -1,5 +1,5 @@
 import type { RouteEventBus, MemberRef } from "../routing/routeEvents.ts";
-import type { ProviderEvent } from "../core/events.ts";
+import { STOP_REASONS, type MessageEndEvent, type ProviderEvent } from "../core/events.ts";
 import { ERROR_CODES, type ProviderError } from "../core/errors.ts";
 import { wireId } from "./http.ts";
 
@@ -19,8 +19,9 @@ export function traceRequest(bus: RouteEventBus, protocol: string) {
     firstText = false,
     ended = false;
   let errorCode: string | undefined;
+  let stopReason: MessageEndEvent["stopReason"] | undefined;
   let usage: { inputTokens?: number; outputTokens?: number } | undefined;
-  function begin(alias = "") {
+  function begin(alias = "", stream?: boolean) {
     if (started) return;
     started = true;
     bus.emit({
@@ -31,6 +32,7 @@ export function traceRequest(bus: RouteEventBus, protocol: string) {
       agent: "",
       groupId: null,
       protocol,
+      stream,
     });
   }
   return {
@@ -56,7 +58,7 @@ export function traceRequest(bus: RouteEventBus, protocol: string) {
       bus.emit({ type: "upstream.firstByte", requestId, at: Date.now(), member, ms: ms() });
     },
     event(e: ProviderEvent) {
-      if (e.type === "text.delta" && e.text && !firstText && member) {
+      if (e.type === "text.delta" && !firstText && member && e.text?.trim()) {
         firstText = true;
         bus.emit({ type: "upstream.firstText", requestId, at: Date.now(), member, ms: ms() });
       }
@@ -65,8 +67,10 @@ export function traceRequest(bus: RouteEventBus, protocol: string) {
         if (Number.isSafeInteger(e.inputTokens)) usage.inputTokens = e.inputTokens;
         if (Number.isSafeInteger(e.outputTokens)) usage.outputTokens = e.outputTokens;
       }
-      if (e.type === "message.end" && e.stopReason === "cancelled")
-        errorCode = ERROR_CODES.PROVIDER_ABORTED;
+      if (e.type === "message.end" && STOP_REASONS.has(e.stopReason)) {
+        stopReason = e.stopReason;
+        if (stopReason === "cancelled") errorCode = ERROR_CODES.PROVIDER_ABORTED;
+      }
     },
     fail(error: ProviderError, missing: boolean) {
       errorCode = missing
@@ -85,7 +89,7 @@ export function traceRequest(bus: RouteEventBus, protocol: string) {
           reroutable: false,
         });
     },
-    end(aborted: boolean, code?: string) {
+    end(aborted: boolean, code?: string, httpStatus?: number) {
       if (ended) return;
       ended = true;
       begin();
@@ -99,6 +103,8 @@ export function traceRequest(bus: RouteEventBus, protocol: string) {
         ms: ms(),
         reroutes: 0,
         usage,
+        stopReason,
+        httpStatus,
         errorCode: cancelled ? "PROVIDER_ABORTED" : errorCode,
         outcome: cancelled ? "cancelled" : errorCode ? "error" : "ok",
       });
