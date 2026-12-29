@@ -587,6 +587,24 @@ test("health、解析错误和日志不回显凭证和请求片段", async (t) =
   assert.doesNotMatch(logs.join(" "), markers);
 });
 
+test("含缓存标记的正文不会被上游错误回显", async (t) => {
+  const wire =
+    "event: session.error\ndata: " + JSON.stringify({ error: { message: prompt } }) + "\n\n";
+  const { origin } = await fakeRoutes(t, undefined, wire);
+  const r = await send(origin, "/v1/messages", {
+    model: "remote",
+    messages: [
+      {
+        role: "user",
+        content: [{ type: "text", text: prompt, cache_control: { type: "ephemeral" } }],
+      },
+    ],
+    max_tokens: 50,
+  });
+  assert.equal(r.status, 500);
+  assert.doesNotMatch(await r.text(), markers);
+});
+
 for (const fault of ["gateway", "cloud", "cloud-echo", "cloud-prompt", "exception", "cli"]) {
   test("HTTP 与流内错误不回显诊断 " + fault, async (t) => {
     const diagnostic = token + " " + prompt + " " + internal;

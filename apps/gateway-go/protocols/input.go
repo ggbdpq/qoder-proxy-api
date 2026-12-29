@@ -195,6 +195,9 @@ func Parse(path string, b M, caps core.Capabilities) (core.Request, *core.Failur
 		}
 		r.Reasoning = str(b["reasoning_effort"])
 	case Responses:
+		if id := b["previous_response_id"]; id != nil && id != "" {
+			return r, core.Invalid("previous_response_id is not supported; send the full input each turn")
+		}
 		missing = "input must contain text"
 		system = str(b["instructions"])
 		msgs = list(b["input"])

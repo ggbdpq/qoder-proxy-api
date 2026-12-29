@@ -1,18 +1,15 @@
 // OpenAI Chat / Responses 下游请求 → CanonicalRequest。
-// v0.1 行为保留：image 部件降级为占位文本，无法扁平化的内容丢弃。
 import { HttpError } from "../../server/http.ts";
 import type { IncomingBody } from "../../server/http.ts";
-import type {
-  CanonicalMessage,
-  CanonicalRequest,
-  CanonicalTool,
-  CanonicalToolCall,
+import {
+  textOf,
+  type CanonicalContentPart,
+  type CanonicalMessage,
+  type CanonicalRequest,
+  type CanonicalTool,
+  type CanonicalToolCall,
 } from "../../core/request.ts";
-
-// 动态 wire 载荷的统一窄化入口：对象 → Record，其余 → null。
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : null;
-}
+import { asRecord, collapse, hasInput, withExtras } from "../content.ts";
 
 function functionCall(id: unknown, fn: Record<string, unknown> | null): CanonicalToolCall {
   if (
@@ -48,40 +45,38 @@ function reasoningEffort(value: unknown): CanonicalRequest["reasoningEffort"] {
 
 export function chatToCanonical(body: IncomingBody, model: string): CanonicalRequest {
   if (body.n != null && body.n !== 1) throw new HttpError(400, "only n=1 is supported");
-  const system: string[] = [];
+  const system: CanonicalContentPart[] = [];
   const messages: CanonicalMessage[] = [];
   for (const message of body.messages ?? []) {
     if (!message || typeof message !== "object") continue;
     const role = String(message.role || "user").toLowerCase();
-    const text = flattenContent(message.content);
+    const parts = openAiParts(message.content);
+    if (role === "system" || role === "developer") {
+      system.push(...parts);
+      continue;
+    }
     if (role === "assistant" && Array.isArray(message.tool_calls) && message.tool_calls.length) {
       const toolCalls = message.tool_calls.map((value) => {
         const call = asRecord(value);
         return functionCall(call?.id, asRecord(call?.function));
       });
-      messages.push({ role, content: text, toolCalls });
+      for (const call of toolCalls) parts.push({ type: "tool_call", ...call });
+      messages.push({ role, content: parts, toolCalls });
       continue;
     }
     if (role === "tool") {
       if (typeof message.tool_call_id !== "string" || !message.tool_call_id.trim())
         throw new HttpError(400, "tool message requires tool_call_id");
-      messages.push({ role, content: text, toolCallId: message.tool_call_id });
+      messages.push(toolResult(message.tool_call_id, textOf({ content: parts })));
       continue;
     }
-    if (!text) continue;
-    if (role === "system" || role === "developer") {
-      system.push(text);
-      continue;
-    }
-    messages.push({
-      role: role === "assistant" ? "assistant" : "user",
-      content: text,
-    });
+    const content = collapse(parts);
+    if (content) messages.push({ role: role === "assistant" ? "assistant" : "user", content });
   }
   const tools = mapOpenAiTools(body.tools);
   return {
     model,
-    system: system.length ? system.join("\n") : undefined,
+    system: collapse(system),
     messages,
     tools,
     toolChoice: toolChoice(body.tool_choice, tools),
@@ -109,52 +104,75 @@ function mapOpenAiTools(tools: unknown): CanonicalTool[] | undefined {
   return mapped.length ? mapped : undefined;
 }
 
+function toolResult(toolCallId: string, content: string): CanonicalMessage {
+  return { role: "tool", toolCallId, content: [{ type: "tool_result", toolCallId, content }] };
+}
+
 export function responsesToCanonical(body: IncomingBody, model: string): CanonicalRequest {
-  const system: string[] = [];
+  if (body.previous_response_id != null && body.previous_response_id !== "") {
+    throw new HttpError(
+      400,
+      "previous_response_id is not supported; send the full input each turn",
+    );
+  }
+  const system: CanonicalContentPart[] = [];
+  if (body.instructions) system.push({ type: "text", text: String(body.instructions) });
   const messages: CanonicalMessage[] = [];
-  const input = body.input;
-  if (typeof input === "string") {
-    if (input.trim()) messages.push({ role: "user", content: input });
-  } else if (Array.isArray(input)) {
+  const input = typeof body.input === "string" ? [body.input] : body.input;
+  if (Array.isArray(input)) {
     for (const item of input) {
-      const rec = asRecord(item);
       if (typeof item === "string") {
         if (item.trim()) messages.push({ role: "user", content: item });
         continue;
       }
-      if (rec?.type === "function_call") {
+      const rec = asRecord(item);
+      if (!rec) continue;
+      if (rec.type === "function_call") {
         const call = functionCall(rec.call_id, rec);
+        const block = withExtras({ type: "tool_call", ...call } as const, rec);
         const last = messages.at(-1);
-        if (last?.toolCalls) last.toolCalls.push(call);
-        else messages.push({ role: "assistant", content: "", toolCalls: [call] });
+        if (last?.toolCalls && Array.isArray(last.content)) {
+          last.toolCalls.push(call);
+          last.content.push(block);
+        } else messages.push({ role: "assistant", content: [block], toolCalls: [call] });
         continue;
       }
-      if (rec?.type === "function_call_output") {
+      if (rec.type === "function_call_output") {
         if (typeof rec.call_id !== "string" || !rec.call_id.trim())
           throw new HttpError(400, "function_call_output requires call_id");
+        const output = Array.isArray(rec.output)
+          ? textOf({ content: openAiParts(rec.output) })
+          : typeof rec.output === "string"
+            ? rec.output
+            : JSON.stringify(rec.output ?? "");
+        messages.push(toolResult(rec.call_id, output));
+        continue;
+      }
+      if (rec.type === "reasoning") {
+        const text = (Array.isArray(rec.summary) ? rec.summary : [])
+          .map((item) => asRecord(item)?.text)
+          .filter((item) => typeof item === "string")
+          .join("");
         messages.push({
-          role: "tool",
-          content: flattenContent(rec.output),
-          toolCallId: rec.call_id,
+          role: "assistant",
+          content: [withExtras({ type: "thinking", text }, rec)],
         });
         continue;
       }
-      if (!rec?.role && !rec?.content && !rec?.text) continue;
       const role = String(rec.role || "user").toLowerCase();
-      const text = flattenContent(rec.content || rec.text || rec);
-      if (!text) continue;
+      const parts = openAiParts(rec.content ?? rec);
       if (role === "system" || role === "developer" || role === "instructions") {
-        system.push(text);
+        system.push(...parts);
         continue;
       }
-      messages.push({ role: role === "assistant" ? "assistant" : "user", content: text });
+      const content = collapse(parts);
+      if (content) messages.push({ role: role === "assistant" ? "assistant" : "user", content });
     }
   }
-  if (body.instructions) system.unshift(String(body.instructions));
   const tools = mapResponsesTools(body.tools);
   return {
     model,
-    system: system.length ? system.join("\n") : undefined,
+    system: collapse(system),
     messages,
     tools: tools?.length ? tools : undefined,
     toolChoice: toolChoice(body.tool_choice, tools),
@@ -181,38 +199,29 @@ function mapResponsesTools(tools: unknown): CanonicalTool[] {
   return mapped;
 }
 
-// v0.1 的 contentToText 语义：text/content 字段优先，image 部件转占位文本。
-function flattenContent(content: unknown): string {
-  if (content == null) return "";
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content
-      .map((part) => {
-        if (typeof part === "string") return part;
-        const rec = asRecord(part);
-        if (!rec) return "";
-        if (typeof rec.text === "string") return rec.text;
-        if (typeof rec.content === "string") return rec.content;
-        if (rec.type === "image_url") {
-          const url = asRecord(rec.image_url)?.url;
-          return `[image: ${url || "attached"}]`;
-        }
-        if (rec.type === "input_image")
-          return `[image: ${rec.image_url || rec.file_id || "attached"}]`;
-        return "";
-      })
-      .filter(Boolean)
-      .join("\n");
+function openAiParts(content: unknown): CanonicalContentPart[] {
+  const parts: CanonicalContentPart[] = [];
+  for (const item of Array.isArray(content) ? content : [content]) {
+    if (typeof item === "string") {
+      if (item) parts.push({ type: "text", text: item });
+      continue;
+    }
+    const rec = asRecord(item);
+    if (!rec) continue;
+    if (rec.type === "image_url" || rec.type === "input_image") {
+      const url =
+        rec.type === "image_url" ? asRecord(rec.image_url)?.url : (rec.image_url ?? rec.file_id);
+      if (typeof url !== "string" || !url.trim())
+        throw new HttpError(400, "image requires a URL or file ID");
+      parts.push(withExtras({ type: "image", url }, rec));
+      continue;
+    }
+    const text = typeof rec.text === "string" ? rec.text : rec.content;
+    if (typeof text === "string" && text) parts.push(withExtras({ type: "text", text }, rec));
   }
-  const rec = asRecord(content);
-  if (typeof rec?.text === "string") return rec.text;
-  if (typeof rec?.content === "string") return rec.content;
-  return "";
+  return parts;
 }
 
 export function assertHasText(request: CanonicalRequest, message: string): void {
-  const hasMessage = (request.messages ?? []).some((m) => String(m.content).trim());
-  if (!hasMessage) {
-    throw new HttpError(400, message);
-  }
+  if (!request.messages.some(hasInput)) throw new HttpError(400, message);
 }

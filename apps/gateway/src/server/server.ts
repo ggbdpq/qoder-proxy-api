@@ -285,18 +285,29 @@ function clientError(error: ProviderError, request: CanonicalRequest) {
         error.code,
         "Provider authentication failed. Check the selected provider's credentials.",
       );
-    case ERROR_CODES.PROVIDER_PROTOCOL_ERROR:
-      if (
-        (request.system &&
-          typeof request.system === "string" &&
-          error.message.includes(request.system)) ||
-        request.messages.some(
-          ({ content }) =>
-            typeof content === "string" && content && error.message.includes(content),
-        )
-      ) {
+    case ERROR_CODES.PROVIDER_PROTOCOL_ERROR: {
+      const echoes = (value?: string) => !!value && error.message.includes(value);
+      const echoesContent = (content: CanonicalRequest["system"]) => {
+        if (!Array.isArray(content)) return echoes(content);
+        return content.some((part) => {
+          switch (part.type) {
+            case "text":
+              return echoes(part.text);
+            case "thinking":
+              return echoes(part.text) || echoes(part.signature);
+            case "image":
+              return echoes(part.url) || echoes(part.data);
+            case "tool_call":
+              return echoes(part.arguments);
+            case "tool_result":
+              return echoes(part.content);
+          }
+        });
+      };
+      if (echoesContent(request.system) || request.messages.some((m) => echoesContent(m.content))) {
         return new ProviderError(error.code, "Upstream protocol error");
       }
+    }
   }
   return error;
 }

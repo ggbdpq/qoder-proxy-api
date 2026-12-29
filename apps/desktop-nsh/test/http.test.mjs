@@ -64,6 +64,36 @@ for (const engine of process.env.QPA_DUAL === "1" ? ["ts", "go"] : ["ts"]) {
       }),
     );
   });
+  test(engine + " 不支持的续接和图片输入在外发前拒绝", async (t) => {
+    const fake = await fakeUpstream();
+    t.after(() => fake.close());
+    const child = await launch(engine, 0, fake.port);
+    t.after(() => child.close());
+    const resume = await request(child.port, paths[1], false, "demo", "", {
+      previous_response_id: "resp_test",
+    });
+    assert.equal(resume.status, 400);
+    assert.match(resume.data.error.message, /previous_response_id/);
+    const url = "https://x.test/image.png";
+    for (const [path, image] of [
+      [paths[0], { type: "image_url", image_url: { url } }],
+      [paths[1], { type: "input_image", image_url: url }],
+      [paths[2], { type: "image", source: { type: "url", url } }],
+    ]) {
+      const input = [{ role: "user", content: [image] }];
+      const result = await request(
+        child.port,
+        path,
+        false,
+        "demo",
+        "",
+        path === paths[1] ? { input } : { messages: input },
+      );
+      assert.equal(result.status, 400);
+      assert.match(result.data.error.message, /vision/);
+    }
+    assert.equal(fake.calls, 0);
+  });
   test(engine + " 托管子进程异常退出后允许手动恢复，不回放", async (t) => {
     let child;
     const c = await control(async (...args) => (child = await launch(...args)));

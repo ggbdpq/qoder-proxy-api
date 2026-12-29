@@ -1,13 +1,18 @@
-// Anthropic Messages 下游请求 → CanonicalRequest。
-// 工具历史保留调用关系，其余内容延续 v0.1 的文本转换。
-import { HttpError } from "../../server/http.ts";
-import type { CanonicalMessage, CanonicalRequest, CanonicalTool } from "../../core/request.ts";
+// Anthropic Messages 下游请求 → CanonicalRequest。text / image / tool_use / tool_result / thinking 逐块保留。
+import type {
+  CanonicalContentPart,
+  CanonicalMessage,
+  CanonicalRequest,
+  CanonicalTool,
+  ImagePart,
+  ThinkingPart,
+  ToolCallPart,
+  ToolResultPart,
+} from "../../core/request.ts";
 import type { IncomingBody } from "../../server/http.ts";
 
-// 动态 wire 载荷的统一窄化入口：对象 → Record，其余 → null。
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : null;
-}
+import { HttpError } from "../../server/http.ts";
+import { asRecord, collapse, withExtras } from "../content.ts";
 
 function toolChoice(value: unknown, tools?: CanonicalTool[]): CanonicalRequest["toolChoice"] {
   if (value == null) return undefined;
@@ -20,47 +25,25 @@ function toolChoice(value: unknown, tools?: CanonicalTool[]): CanonicalRequest["
 }
 
 export function anthropicToCanonical(body: IncomingBody, model: string): CanonicalRequest {
-  const system = flattenBlocks(body.system);
+  const system = collapse(anthropicParts(body.system));
   const thinking = asRecord(body.thinking)?.type;
   const messages: CanonicalMessage[] = [];
   for (const message of body.messages ?? []) {
     if (!message || typeof message !== "object") continue;
     const role =
       String(message.role || "user").toLowerCase() === "assistant" ? "assistant" : "user";
-    const text = flattenBlocks(message.content);
-    if (Array.isArray(message.content)) {
-      const blocks = message.content.map(asRecord);
-      if (role === "assistant") {
-        const toolCalls = blocks.flatMap((block) => {
-          if (block?.type !== "tool_use") return [];
-          if (
-            typeof block.id !== "string" ||
-            !block.id.trim() ||
-            typeof block.name !== "string" ||
-            !block.name.trim()
-          )
-            throw new HttpError(400, "tool_use requires id and name");
-          return [{ id: block.id, name: block.name, arguments: JSON.stringify(block.input ?? {}) }];
-        });
-        if (toolCalls.length) {
-          messages.push({ role, content: text, toolCalls });
-          continue;
-        }
-      } else {
-        for (const block of blocks) {
-          if (block?.type !== "tool_result") continue;
-          if (typeof block.tool_use_id !== "string" || !block.tool_use_id.trim())
-            throw new HttpError(400, "tool_result requires tool_use_id");
-          messages.push({
-            role: "tool",
-            toolCallId: block.tool_use_id,
-            content: flattenBlocks(block.content),
-          });
-        }
-      }
-    }
-    if (!text) continue;
-    messages.push({ role, content: text });
+    const parts = anthropicParts(message.content);
+    const content = collapse(parts);
+    if (content === undefined) continue;
+    const canonical: CanonicalMessage = { role, content };
+    const calls = parts.filter((part): part is ToolCallPart => part.type === "tool_call");
+    if (calls.length)
+      canonical.toolCalls = calls.map((call) => ({
+        id: call.id,
+        name: call.name,
+        arguments: call.arguments,
+      }));
+    messages.push(canonical);
   }
   let tools: CanonicalTool[] | undefined;
   if (Array.isArray(body.tools)) {
@@ -78,7 +61,7 @@ export function anthropicToCanonical(body: IncomingBody, model: string): Canonic
   }
   return {
     model,
-    system: system || undefined,
+    system,
     messages,
     tools,
     toolChoice: toolChoice(body.tool_choice, tools),
@@ -89,20 +72,83 @@ export function anthropicToCanonical(body: IncomingBody, model: string): Canonic
   };
 }
 
-function flattenBlocks(content: unknown): string {
-  if (content == null) return "";
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content
-      .map((block) => {
-        if (typeof block === "string") return block;
-        const rec = asRecord(block);
-        if (!rec) return "";
-        if (rec.type === "text" && typeof rec.text === "string") return rec.text;
-        return "";
-      })
-      .filter(Boolean)
-      .join("\n");
+function anthropicParts(content: unknown): CanonicalContentPart[] {
+  if (content == null) return [];
+  if (typeof content === "string") return content ? [{ type: "text", text: content }] : [];
+  if (!Array.isArray(content)) return [];
+  const parts: CanonicalContentPart[] = [];
+  for (const block of content) {
+    if (typeof block === "string") {
+      if (block) parts.push({ type: "text", text: block });
+      continue;
+    }
+    const rec = asRecord(block);
+    if (!rec) continue;
+    if (rec.type === "text" && typeof rec.text === "string") {
+      parts.push(withExtras({ type: "text", text: rec.text }, rec));
+      continue;
+    }
+    if (rec.type === "image") {
+      const source = asRecord(rec.source) ?? {};
+      const part: ImagePart = { type: "image" };
+      if (typeof source.media_type === "string") part.mediaType = source.media_type;
+      if (typeof source.data === "string") part.data = source.data;
+      if (typeof source.url === "string") part.url = source.url;
+      if (!part.url?.trim() && !part.data?.trim())
+        throw new HttpError(400, "image requires a URL or base64 data");
+      parts.push(withExtras(part, rec));
+      continue;
+    }
+    if (rec.type === "thinking") {
+      const part: ThinkingPart = {
+        type: "thinking",
+        text: typeof rec.thinking === "string" ? rec.thinking : "",
+      };
+      if (typeof rec.signature === "string") part.signature = rec.signature;
+      parts.push(withExtras(part, rec));
+      continue;
+    }
+    if (rec.type === "tool_use") {
+      if (
+        typeof rec.id !== "string" ||
+        !rec.id.trim() ||
+        typeof rec.name !== "string" ||
+        !rec.name.trim()
+      )
+        throw new HttpError(400, "tool_use requires id and name");
+      const call: ToolCallPart = {
+        type: "tool_call",
+        id: rec.id,
+        name: rec.name,
+        arguments: typeof rec.input === "string" ? rec.input : JSON.stringify(rec.input ?? {}),
+      };
+      parts.push(withExtras(call, rec));
+      continue;
+    }
+    if (rec.type === "tool_result") {
+      if (typeof rec.tool_use_id !== "string" || !rec.tool_use_id.trim())
+        throw new HttpError(400, "tool_result requires tool_use_id");
+      const part: ToolResultPart = {
+        type: "tool_result",
+        toolCallId: rec.tool_use_id,
+        content: toolResultText(rec.content),
+      };
+      if (rec.is_error === true) part.isError = true;
+      parts.push(withExtras(part, rec));
+    }
   }
-  return "";
+  return parts;
+}
+
+function toolResultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((block) => {
+      if (typeof block === "string") return block;
+      const rec = asRecord(block);
+      return rec?.type === "text" && typeof rec.text === "string" ? rec.text : "";
+    })
+    .filter(Boolean)
+    .join("\n");
 }

@@ -18,7 +18,10 @@
 | `maxTokens` / `temperature` / `reasoningEffort` | 可选标量                 | `reasoningEffort: low \| medium \| high \| max`                                                                                   |
 | `metadata`                                      | Record（可选）           | 透传（如 Anthropic title）                                                                                                        |
 
-Part 只有两种：`{ type: "text", text }` 与 `{ type: "image", source }`。
+TypeScript 网关支持 `text`、`image`、`tool_call`、`tool_result` 和 `thinking` 五种内容块。
+图片保留 `url` 或 `data` 与 `mediaType`，工具结果用 `toolCallId` 关联调用。
+思考块可带 `signature`，块级缓存标记放在 `providerExtras.cache_control`。
+普通文本仍可用字符串表示，`textOf` 只提取正文。
 `createProviderContext()` 生成 `ProviderContext`（requestId / conversationId /
 cwd / signal），运行上下文一律走 context，不污染消息正文。
 
@@ -64,11 +67,10 @@ modelDiscovery / usage / resume。
 `assertCapability(capabilities, request)` 是唯一的拒绝路径，**不做隐式降级**：
 
 - 请求带工具定义、调用历史或工具结果，且 `tools === "none"` 时返回 `UNSUPPORTED_CAPABILITY`。
-- 请求指定 `reasoningEffort` 或 `thinkingRequested: true`，且 `thinking === "none"` 时返回 `UNSUPPORTED_CAPABILITY`。可选布尔值 `thinkingRequested` 表示只知道调用方请求了思考，不推断强度。
+- 请求指定 `reasoningEffort`、`thinkingRequested: true` 或带思考块，且 `thinking === "none"` 时返回 `UNSUPPORTED_CAPABILITY`。可选布尔值 `thinkingRequested` 表示只知道调用方请求了思考，不推断强度。
 - 请求含 image part 且 `vision === "none"` → `UNSUPPORTED_CAPABILITY`
 
-降级类转换（如 OpenAI `image_url` → 占位文本）发生在协议入站解析层并在
-README 声明，协商层只看 Canonical 请求与显式能力。
+能力检查在外发前进行。入站保留签名和缓存标记，各 Provider 对这些字段的实际支持须单独验证。
 
 ## 聚合（`core/aggregate.ts`）
 

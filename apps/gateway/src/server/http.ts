@@ -13,6 +13,7 @@ export interface IncomingBody {
   n?: unknown;
   messages?: Array<Record<string, unknown>>;
   input?: unknown;
+  previous_response_id?: unknown;
   system?: unknown;
   instructions?: unknown;
   tools?: unknown;

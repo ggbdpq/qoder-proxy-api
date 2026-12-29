@@ -1,5 +1,5 @@
 // Qoder Cloud SSE 事件 → Canonical Event 的归一化层。
-import type { CanonicalRequest } from "../../core/request.ts";
+import { textOf, type CanonicalRequest } from "../../core/request.ts";
 
 // 宽松 JSON 记录：动态取值的统一读取形状（值保持 unknown，消费处自行窄化）。
 export type JsonRecord = { [key: string]: unknown };
@@ -160,34 +160,15 @@ export function extractQoderError(sseEvent: QoderSseEvent): string | null {
 // CanonicalRequest → Cloud prompt 文本。保持 v0.1 "Role: text" 扁平化语义。
 export function canonicalToPrompt(request: CanonicalRequest): string {
   const parts = [];
-  const systemText = flattenContent(request.system);
+  const systemText = request.system ? textOf({ content: request.system }) : "";
   if (systemText) parts.push(`System: ${systemText}`);
   for (const message of request.messages ?? []) {
     if (!message || typeof message !== "object") continue;
-    const text = flattenContent(message.content);
+    const text = textOf(message);
     if (!text) continue;
     parts.push(`${normalizeRole(message.role)}: ${text}`);
   }
   return parts.join("\n\n");
-}
-
-function flattenContent(content: unknown): string {
-  if (content == null) return "";
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    const parts: unknown[] = content;
-    return parts
-      .map((part) => {
-        if (typeof part === "string") return part;
-        if (!isRecord(part)) return "";
-        if (typeof part.text === "string") return part.text;
-        if (part.type === "image") return "[image: attached]";
-        return "";
-      })
-      .filter(Boolean)
-      .join("\n");
-  }
-  return "";
 }
 
 function normalizeRole(role: unknown): string {

@@ -4,12 +4,13 @@
 import { randomUUID } from "node:crypto";
 import { ERROR_CODES, ProviderError, toProviderError } from "../../core/errors.ts";
 import { assertCapability } from "../../core/capabilities.ts";
+import { textOf } from "../../core/request.ts";
 import type { ProviderCapabilities } from "../../core/capabilities.ts";
 import type {
   CanonicalRequest,
   ProviderContext,
   CanonicalMessage,
-  TextPart,
+  ImagePart,
 } from "../../core/request.ts";
 import type { ProviderEvent } from "../../core/events.ts";
 import type { ProviderModel } from "../../core/provider.ts";
@@ -280,51 +281,56 @@ function blankResponseMeta(): GatewayResponseMeta {
   };
 }
 
-function messageText(message: CanonicalMessage): string {
-  if (typeof message.content === "string") return message.content;
-  if (Array.isArray(message.content)) {
-    return message.content
-      .filter((part): part is TextPart => part?.type === "text" && typeof part.text === "string")
-      .map((part) => part.text)
-      .join("\n");
-  }
-  return "";
-}
-
 function latestUserText(request: CanonicalRequest): string {
   for (let i = (request.messages ?? []).length - 1; i >= 0; i -= 1) {
     if (request.messages[i]?.role === "user") {
-      const text = messageText(request.messages[i]).trim();
+      const text = textOf(request.messages[i]).trim();
       if (text) return text;
     }
   }
   return "";
 }
 
-function collectImages(messages: CanonicalMessage[]): string[] {
-  const urls: string[] = [];
-  for (const message of messages ?? []) {
-    if (!Array.isArray(message.content)) continue;
-    for (const part of message.content) {
-      if (part?.type !== "image") continue;
-      const url = part.source?.url || part.source?.data;
-      if (typeof url === "string") urls.push(url);
-    }
-  }
-  return urls;
+function imageWireUrl(part: ImagePart): string {
+  if (part.url) return part.url;
+  if (part.data) return part.mediaType ? `data:${part.mediaType};base64,${part.data}` : part.data;
+  const legacy = part.source?.url ?? part.source?.data;
+  return typeof legacy === "string" ? legacy : "";
 }
 
 function mapMessages(request: CanonicalRequest): GatewayWireMessage[] {
   const rebuilt: GatewayWireMessage[] = [];
+  function addResult(content: string, id?: string) {
+    const entry: GatewayWireMessage = {
+      role: "tool",
+      content,
+      response_meta: blankResponseMeta(),
+      reasoning_content_signature: "",
+    };
+    if (id) entry.tool_call_id = id;
+    rebuilt.push(entry);
+  }
   const messages: CanonicalMessage[] = request.system
     ? [{ role: "system", content: request.system }, ...request.messages]
     : request.messages;
   for (const message of messages) {
-    const text = messageText(message);
+    const text = textOf(message);
+    const blocks = typeof message.content === "string" ? [] : message.content;
+    if (message.role === "tool") {
+      const result = blocks.find((part) => part.type === "tool_result");
+      addResult(result?.content ?? text, result?.toolCallId ?? message.toolCallId);
+      continue;
+    }
     if (message.role === "user") {
-      const parts: GatewayContentPart[] = collectImages([message]).map(
-        (url): GatewayContentPart => ({ type: "image_url", image_url: { url } }),
-      );
+      // Messages 的同一轮可以同时包含多个工具结果、图片和下一条用户指令。
+      const parts: GatewayContentPart[] = [];
+      for (const part of blocks) {
+        if (part.type === "tool_result") addResult(part.content, part.toolCallId);
+        if (part.type === "image") {
+          const url = imageWireUrl(part);
+          if (url) parts.push({ type: "image_url", image_url: { url } });
+        }
+      }
       if (text.trim()) parts.push({ type: "text", text });
       if (!parts.length) continue;
       rebuilt.push({
@@ -333,17 +339,6 @@ function mapMessages(request: CanonicalRequest): GatewayWireMessage[] {
         contents: parts,
         response_meta: blankResponseMeta(),
       });
-      continue;
-    }
-    if (message.role === "tool") {
-      const entry: GatewayWireMessage = {
-        role: "tool",
-        content: text,
-        response_meta: blankResponseMeta(),
-        reasoning_content_signature: "",
-      };
-      if (message.toolCallId) entry.tool_call_id = message.toolCallId;
-      rebuilt.push(entry);
       continue;
     }
     if (!text.trim() && !message.toolCalls?.length) continue;

@@ -8,17 +8,19 @@
 
 | 端点                                          | 解析要点                                                                                                                                                         |
 | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/v1/chat/completions`（`openai/request.ts`） | `system`/`developer` 角色进 canonical `system` 字段，其余 role 归一；`image_url` 内容降级为占位文本（v0.1 语义）；tools 的 `function.parameters` → `inputSchema` |
-| `/v1/responses`（`openai/request.ts`）        | `input` 接受字符串或数组，支持消息、`function_call` 和 `function_call_output`。`instructions` 进入 `system`。 |
-| `/v1/messages`（`anthropic/request.ts`）      | `system` 接受字符串或文本块。消息保留文本、`tool_use` 和 `tool_result` 的文本结果，图像块沿用旧版丢弃行为。 |
+| `/v1/chat/completions`（`openai/request.ts`） | `system` 和 `developer` 进入 `system`。`image_url` 转为图片块，`tool_calls` 保留调用 ID 和参数。 |
+| `/v1/responses`（`openai/request.ts`）        | `input` 接受字符串或数组，保留 `input_image`、推理摘要、`function_call` 和 `function_call_output`。`instructions` 进入 `system`。 |
+| `/v1/messages`（`anthropic/request.ts`）      | 按顺序保留文本、图片、工具调用、工具结果和思考块。Gateway 转发时为同一轮的每个工具结果生成独立的工具消息。 |
 
-入站共享工具（`server/http.ts`）：`readJsonBody`（JSON body）、
-`requireBearer`（下游鉴权，`QODER_PROXY_API_KEY`）、`asRecord` 窄化。
+入站通过 `server/http.ts` 的 `readJsonBody` 读取 JSON，`requireBearer` 校验下游密钥。
+`protocols/content.ts` 提供 `asRecord`、内容块合并和有效输入检查。
 body 的动态字段一律 `unknown` + 窄化读取，不信任客户端形状。
 
 ### 调用方要检查的字段
 
 - Chat 只支持一个候选答案。省略 `n` 或传 `1`。上游混入其他候选时请求失败，避免把不同答案或工具参数拼在一起。
+- Responses 暂不支持 `previous_response_id`。传入非空 ID 会返回 400，每轮请发送完整输入。
+- TypeScript 网关向支持视觉的 Gateway 转发用户图片。CLI 和 Cloud 遇到图片会在外发前返回 400。
 - 回传工具结果时带上调用历史。Chat 的 `tool_call_id` 对应 `tool_calls[].id`，Responses 用 `call_id` 关联两项，Messages 的 `tool_use_id` 对应 `tool_use.id`。缺少关联 ID 会返回 400。
 - 注册工具后，`tool_choice` 可设自动、禁用或指定已声明的名称，使用各协议自己的写法。无法映射的策略（例如 `required`）返回 400。工具回传和选择只在 gateway 假上游核对过。
 - Chat 的 `reasoning_effort`、Responses 的 `reasoning.effort` 和 Messages 的 `thinking` 开启请求会触发思考能力检查。Cloud 不支持该能力。其他链路通过检查也不能保证上游执行指定强度或预算。

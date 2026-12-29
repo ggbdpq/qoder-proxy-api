@@ -3,6 +3,7 @@ import { HttpError, wireId, writeJson } from "../../server/http.ts";
 import type { ProtocolHandlerArgs } from "../../server/http.ts";
 import { beginSse, writeAnthropicSse } from "../../server/sse.ts";
 import { anthropicToCanonical } from "./request.ts";
+import { hasInput } from "../content.ts";
 import {
   STOP_REASON,
   TEXT_BLOCK,
@@ -55,8 +56,7 @@ export async function handleAnthropicMessages({
   run,
 }: ProtocolHandlerArgs): Promise<void> {
   const request = anthropicToCanonical(body, model);
-  if (!request.messages.some((m) => String(m.content).trim()))
-    throw new HttpError(400, "messages must contain text");
+  if (!request.messages.some(hasInput)) throw new HttpError(400, "messages must contain text");
 
   const id = wireId("msg");
   if (body.stream) {

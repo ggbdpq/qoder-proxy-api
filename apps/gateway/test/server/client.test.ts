@@ -14,6 +14,122 @@ const question = { role: "user", content: "lookup" };
 const fn = { name: "lookup", arguments: '{"n":2}' };
 const call = { id: "c1", type: "function", function: fn };
 const result = { role: "tool", tool_call_id: "c1", content: "two" };
+
+test("接入 三协议保留图片，纯文本 Provider 在发送前拒绝图片", async (t) => {
+  const { origin, gw, cloud } = await fakeRoutes(t);
+  const url = "https://x.test/look.png";
+  for (const [path, body, expected] of [
+    [
+      chat,
+      { messages: [{ role: "user", content: [{ type: "image_url", image_url: { url } }] }] },
+      url,
+    ],
+    [
+      responses,
+      { input: [{ role: "user", content: [{ type: "input_image", image_url: url }] }] },
+      url,
+    ],
+    [
+      messages,
+      {
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "image", source: { type: "base64", media_type: "image/png", data: "eA==" } },
+            ],
+          },
+        ],
+      },
+      "data:image/png;base64,eA==",
+    ],
+  ] as const) {
+    const res = await post(origin, path, { model: "fast", ...body });
+    assert.equal(res.status, 200);
+    const sent = JSON.parse(decode(gw.state.chatRequests.at(-1)!.body).toString());
+    assert.equal(sent.messages[0].contents[0].image_url.url, expected);
+    assert.equal(sent.model_config.is_vl, true);
+    for (const model of ["remote", "local"]) {
+      const rejected = await post(origin, path, { model, ...body });
+      assert.equal(rejected.status, 400);
+      assert.match((await rejected.json()).error.message, /vision/);
+    }
+  }
+  assert.equal(gw.state.chatRequests.length, 3);
+  assert.equal(cloud.state.sessions.length, 0);
+});
+
+test("接入 Messages 同一轮的多个工具结果保持关联，不混入用户正文", async (t) => {
+  const { origin, gw, cloud } = await fakeRoutes(t);
+  const body = {
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "a", content: [{ type: "text", text: "one" }] },
+          { type: "tool_result", tool_use_id: "b", content: "two" },
+          { type: "text", text: "next" },
+        ],
+      },
+    ],
+  };
+  assert.equal((await post(origin, messages, { model: "fast", ...body })).status, 200);
+  const sent = JSON.parse(decode(gw.state.chatRequests[0].body).toString());
+  assert.deepEqual(
+    sent.messages.slice(0, 2).map((m: typeof result) => [m.role, m.tool_call_id, m.content]),
+    [
+      ["tool", "a", "one"],
+      ["tool", "b", "two"],
+    ],
+  );
+  assert.deepEqual(sent.messages[2].contents, [{ type: "text", text: "next" }]);
+  assert.equal(sent.chat_context.text.text, "next");
+  assert.equal((await post(origin, messages, { model: "remote", ...body })).status, 400);
+  assert.equal(cloud.state.sessions.length, 0);
+});
+
+test("接入 不支持的 Responses 续接与无效工具历史均不发上游", async (t) => {
+  const { origin, gw } = await fakeRoutes(t);
+  for (const [path, body, reason] of [
+    [responses, { input: "x", previous_response_id: "resp_test" }, /previous_response_id/],
+    [
+      responses,
+      { input: [question, { type: "function_call_output", call_id: " ", output: "x" }] },
+      /call_id/,
+    ],
+    [
+      chat,
+      { messages: [question, { role: "assistant", tool_calls: [{ ...call, id: "" }] }] },
+      /function call/,
+    ],
+    [
+      messages,
+      {
+        messages: [
+          question,
+          { role: "user", content: [{ type: "tool_result", tool_use_id: " ", content: "x" }] },
+        ],
+      },
+      /tool_use_id/,
+    ],
+    [
+      messages,
+      {
+        messages: [
+          question,
+          { role: "assistant", content: [{ type: "tool_use", id: "", name: "lookup" }] },
+        ],
+      },
+      /tool_use/,
+    ],
+  ] as const) {
+    const res = await post(origin, path, { model: "fast", ...body });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error.message, reason);
+  }
+  assert.equal(gw.state.chatRequests.length, 0);
+});
+
 for (const [path, body] of [
   [
     chat,
